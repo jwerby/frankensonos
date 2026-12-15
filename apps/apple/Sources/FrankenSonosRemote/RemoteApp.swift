@@ -3,6 +3,9 @@ import Foundation
 #if os(macOS) || os(iOS)
 import SwiftUI
 import FrankenSonosKit
+#if os(iOS)
+import UIKit
+#endif
 #if os(macOS)
 import AppKit
 #endif
@@ -19,6 +22,34 @@ import AppKit
     }
 }
 
+private enum HouseSnapshotCache {
+    private static var fileURL: URL? {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("frankensonos-house-cache.json")
+    }
+
+    static func load(for endpoint: String) -> CachedHouseState? {
+        guard let url = fileURL,
+              let data = try? Data(contentsOf: url),
+              let cached = try? JSONDecoder().decode(CachedHouseState.self, from: data),
+              cached.endpoint == endpoint else { return nil }
+        return try? cached.validated()
+    }
+
+    static func save(_ state: CachedHouseState) {
+        guard let url = fileURL else { return }
+        Task.detached(priority: .utility) {
+            guard let data = try? JSONEncoder().encode(state) else { return }
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    static func clear() {
+        guard let url = fileURL else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+}
+
 @MainActor final class RemoteBridge: ObservableObject {
     let model: RemoteModel
     let activity: ActivityModel
@@ -31,12 +62,23 @@ import AppKit
     let settingsReader: ListeningSettingsModel.Reader
     let hardwareVolume = HardwareVolumeManager()
     let endpoint: String
-    private var hardwareSyncScheduled = false
+    private(set) var reconnectGraceElapsed = false
+    private var postChangeScheduled = false
+    private var reconnectGraceTask: Task<Void, Never>?
+    private var backgroundGraceTask: Task<Void, Never>?
+    private var isInBackground = false
+    #if os(iOS)
+    private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    #endif
+    private var lastSavedObservedAt: Date?
+    private var lastSavedRoom: RoomID?
+
     init(endpoint: DaemonEndpoint) {
         self.endpoint = endpoint.url.absoluteString
+        let cached = HouseSnapshotCache.load(for: self.endpoint)
         let client = DaemonClient(endpoint: endpoint)
         settingsReader = { try await client.listeningSettings($0) }
-        model = RemoteModel(client: client)
+        model = RemoteModel(client: client, initialSnapshot: cached?.snapshot, initialRoom: cached?.selectedRoom)
         spotify = SpotifySetupModel(client: client)
         activity = ActivityModel(client: client)
         catalog = LibraryCatalogModel(client: client)
@@ -44,7 +86,7 @@ import AppKit
         diagnostics = DiagnosticsModel(client: client)
         queueSearch = QueueSearchModel(client: client)
         spotifySearch = SpotifySearchModel(client: client)
-        hardwareVolume.onBackgroundDisarm = { [weak model] in model?.suspend() }
+        hardwareVolume.onBackgroundDisarm = { [weak self] in self?.completeBackgroundGraceSuspend() }
         spotifySearch.onChange = { [weak self] in self?.objectWillChange.send() }
         queueSearch.onChange = { [weak self] in self?.objectWillChange.send() }
         diagnostics.onChange = { [weak self] in self?.objectWillChange.send() }
@@ -53,17 +95,142 @@ import AppKit
         activity.onChange = { [weak self] in self?.objectWillChange.send() }
         model.onChange = { [weak self] in
             self?.objectWillChange.send()
-            self?.scheduleHardwareSync()
+            self?.schedulePostChange()
         }
         spotify.onChange = { [weak self] in self?.objectWillChange.send() }
     }
-    private func scheduleHardwareSync() {
-        guard !hardwareSyncScheduled else { return }
-        hardwareSyncScheduled = true
+
+    private func schedulePostChange() {
+        guard !postChangeScheduled else { return }
+        postChangeScheduled = true
         Task { @MainActor [weak self] in
             guard let self else { return }
-            self.hardwareSyncScheduled = false
+            self.postChangeScheduled = false
+            self.updateReconnectGrace()
+            self.persistSnapshotIfChanged()
             self.hardwareVolume.sync(model: self.model)
+        }
+    }
+
+    private func updateReconnectGrace() {
+        let needsGrace = ConnectionBannerPolicy.needsReconnectGrace(active: model.active, view: model.house)
+        if needsGrace {
+            guard !reconnectGraceElapsed, reconnectGraceTask == nil else { return }
+            reconnectGraceTask = Task { @MainActor [weak self] in
+                do {
+                    try await Task.sleep(for: .milliseconds(2_500))
+                } catch {
+                    return
+                }
+                guard let self, !Task.isCancelled else { return }
+                self.reconnectGraceTask = nil
+                if ConnectionBannerPolicy.needsReconnectGrace(active: self.model.active, view: self.model.house),
+                   !self.reconnectGraceElapsed {
+                    self.objectWillChange.send()
+                    self.reconnectGraceElapsed = true
+                }
+            }
+        } else {
+            reconnectGraceTask?.cancel()
+            reconnectGraceTask = nil
+            if reconnectGraceElapsed {
+                objectWillChange.send()
+                reconnectGraceElapsed = false
+            }
+        }
+    }
+
+    private func persistSnapshotIfChanged() {
+        guard model.house?.isConnected == true,
+              let snapshot = model.house?.snapshot,
+              snapshot.isComplete else { return }
+        let room = model.selectedRoom
+        guard snapshot.observedAt != lastSavedObservedAt || room != lastSavedRoom else { return }
+        lastSavedObservedAt = snapshot.observedAt
+        lastSavedRoom = room
+        HouseSnapshotCache.save(CachedHouseState(endpoint: endpoint, snapshot: snapshot, selectedRoom: room))
+    }
+
+    func handleBackgroundEntry() {
+        isInBackground = true
+        spotify.suspend(); activity.suspend(); catalog.suspend(); rehearsal.suspend(); diagnostics.suspend(); queueSearch.suspend(); spotifySearch.suspend()
+        hardwareVolume.handleScenePhase(.background, model: model)
+        if !hardwareVolume.keepsBackgroundSessionAlive {
+            beginBackgroundGraceSuspend()
+        }
+    }
+
+    func handleInactiveEntry() {
+        hardwareVolume.handleScenePhase(.inactive, model: model)
+    }
+
+    func handleForegroundEntry(showSpotify: Bool, showActivity: Bool) {
+        isInBackground = false
+        cancelBackgroundGrace()
+        if model.active && model.house?.phase == .retrying {
+            model.suspend()
+            model.resume()
+        } else {
+            model.resume()
+        }
+        updateReconnectGrace()
+        hardwareVolume.handleScenePhase(.active, model: model)
+        if showSpotify { spotify.resume() }
+        if showActivity { activity.resume() }
+    }
+
+    private func beginBackgroundGraceSuspend() {
+        cancelBackgroundGrace()
+        #if os(iOS)
+        backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "FrankenSonos.KeepAlive") { [weak self] in
+            Task { @MainActor in
+                self?.completeBackgroundGraceSuspend()
+            }
+        }
+        if backgroundTaskID == .invalid {
+            model.suspend()
+            return
+        }
+        backgroundGraceTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(20))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            self?.completeBackgroundGraceSuspend()
+        }
+        #else
+        model.suspend()
+        #endif
+    }
+
+    private func completeBackgroundGraceSuspend() {
+        cancelBackgroundGrace()
+        if isInBackground && !hardwareVolume.keepsBackgroundSessionAlive {
+            model.suspend()
+        }
+    }
+
+    private func cancelBackgroundGrace() {
+        backgroundGraceTask?.cancel()
+        backgroundGraceTask = nil
+        #if os(iOS)
+        if backgroundTaskID != .invalid {
+            UIApplication.shared.endBackgroundTask(backgroundTaskID)
+            backgroundTaskID = .invalid
+        }
+        #endif
+    }
+
+    func stopAll(clearCache: Bool = false) {
+        cancelBackgroundGrace()
+        reconnectGraceTask?.cancel()
+        reconnectGraceTask = nil
+        hardwareVolume.stop()
+        spotify.stop(); activity.stop(); catalog.stop(); rehearsal.stop(); diagnostics.stop(); queueSearch.stop(); spotifySearch.stop(); model.stop()
+        if clearCache {
+            HouseSnapshotCache.clear()
         }
     }
 }
@@ -85,8 +252,7 @@ import AppKit
         Group {
             if let bridge {
                 RemoteScreen(bridge: bridge, openSpotify: { showSpotify = true }, openActivity: { showActivity = true }) {
-                    bridge.hardwareVolume.stop()
-                    bridge.spotify.stop(); bridge.activity.stop(); bridge.catalog.stop(); bridge.rehearsal.stop(); bridge.diagnostics.stop(); bridge.queueSearch.stop(); bridge.spotifySearch.stop(); bridge.model.stop()
+                    bridge.stopAll(clearCache: true)
                     showSpotify = false; showActivity = false; pendingReplay = nil
                     self.bridge = nil
                 }
@@ -174,32 +340,18 @@ import AppKit
         .onChange(of: scenePhase) { _, phase in
             if phase == .background {
                 pendingReplay = nil
-                bridge?.spotify.suspend(); bridge?.activity.suspend(); bridge?.catalog.suspend(); bridge?.rehearsal.suspend(); bridge?.diagnostics.suspend(); bridge?.queueSearch.suspend(); bridge?.spotifySearch.suspend()
-                if let bridge {
-                    bridge.hardwareVolume.handleScenePhase(.background, model: bridge.model)
-                    if !bridge.hardwareVolume.keepsBackgroundSessionAlive {
-                        bridge.model.suspend()
-                    }
-                }
+                bridge?.handleBackgroundEntry()
             }
             else if phase == .inactive {
-                if let bridge {
-                    bridge.hardwareVolume.handleScenePhase(.inactive, model: bridge.model)
-                }
+                bridge?.handleInactiveEntry()
             }
             else if phase == .active {
-                bridge?.model.resume()
-                if let bridge {
-                    bridge.hardwareVolume.handleScenePhase(.active, model: bridge.model)
-                }
-                if showSpotify { bridge?.spotify.resume() }
-                if showActivity { bridge?.activity.resume() }
+                bridge?.handleForegroundEntry(showSpotify: showSpotify, showActivity: showActivity)
             }
         }
         .onDisappear {
             pendingReplay = nil
-            bridge?.hardwareVolume.stop()
-            bridge?.spotify.stop(); bridge?.activity.stop(); bridge?.catalog.stop(); bridge?.rehearsal.stop(); bridge?.diagnostics.stop(); bridge?.queueSearch.stop(); bridge?.spotifySearch.stop(); bridge?.model.stop()
+            bridge?.stopAll(clearCache: false)
         }
         .alert("Replay was not started", isPresented: Binding(get: { replayProblem != nil }, set: { if !$0 { replayProblem = nil } })) {
             Button("OK") { replayProblem = nil }

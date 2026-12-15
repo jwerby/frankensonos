@@ -59,7 +59,7 @@ import FrankenSonosKit
             }
         }
         .safeAreaInset(edge: .bottom) {
-            if !model.active || model.house?.isConnected != true || model.house?.phase == .retrying {
+            if ConnectionBannerPolicy.shouldShowStaleLabels(active: model.active, view: model.house, graceElapsed: bridge.reconnectGraceElapsed) {
                 Label(model.active ? "Reconnecting · showing the last room list" : "Connection suspended",
                       systemImage: "wifi.exclamationmark")
                     .font(.caption).foregroundStyle(.secondary)

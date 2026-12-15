@@ -3,7 +3,7 @@ import Foundation
 /// A read-only house observation, not an atomic reservation for a command.
 /// Missing room state is always paired with a failure; it is never replaced
 /// with a fabricated zero volume or another household's same-named room.
-public struct HouseSnapshot: Sendable {
+public struct HouseSnapshot: Codable, Sendable {
     public let zones: [Zone]
     public let states: [RoomID: ZoneState]
     public let failures: [RoomID: String]
@@ -99,6 +99,32 @@ extension DaemonClient {
         }
         try Task.checkCancellation()
         return HouseSnapshot(zones: zones, states: states, failures: failures, observedAt: Date(), stateObservedAt: stateObservedAt)
+    }
+}
+
+public struct CachedHouseState: Codable, Sendable {
+    public let endpoint: String
+    public let snapshot: HouseSnapshot
+    public let selectedRoom: RoomID?
+
+    public init(endpoint: String, snapshot: HouseSnapshot, selectedRoom: RoomID?) {
+        self.endpoint = endpoint
+        self.snapshot = snapshot
+        self.selectedRoom = selectedRoom
+    }
+
+    public func validated() throws -> Self {
+        let zones = try Zone.validate(snapshot.zones)
+        let byRoom = Dictionary(uniqueKeysWithValues: zones.flatMap { zone in
+            zone.rooms.map { ($0, zone) }
+        })
+        for (id, state) in snapshot.states {
+            guard let zone = byRoom[id] else {
+                throw ContractError.invalid("Cached state references an unknown room.")
+            }
+            _ = try state.validated(for: zone)
+        }
+        return self
     }
 }
 

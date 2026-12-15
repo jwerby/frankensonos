@@ -86,6 +86,31 @@ public struct LiveHouseView: Sendable {
     }
 }
 
+public enum ConnectionBannerPolicy: Sendable {
+    public static func needsReconnectGrace(active: Bool, view: LiveHouseView?) -> Bool {
+        active && view?.problem == nil && view?.phase != .retrying
+            && (view == nil || view?.isConnected != true || view?.snapshot == nil)
+    }
+
+    public static func shouldShowBanner(active: Bool, view: LiveHouseView?, graceElapsed: Bool) -> Bool {
+        guard active else { return true }
+        if view?.problem != nil || view?.phase == .retrying { return true }
+        if view?.snapshot?.failures.isEmpty == false { return true }
+        if needsReconnectGrace(active: active, view: view) { return graceElapsed }
+        return false
+    }
+
+    public static func shouldShowStaleLabels(active: Bool, view: LiveHouseView?, graceElapsed: Bool) -> Bool {
+        !active || view?.problem != nil || view?.phase == .retrying || (view?.isConnected != true && graceElapsed)
+    }
+
+    public static func shouldShowDiscoveryPrompt(active: Bool, view: LiveHouseView?, selectedZone: Zone?,
+                                                findingSpeakers: Bool, hasReportOrProblem: Bool,
+                                                graceElapsed: Bool) -> Bool {
+        findingSpeakers || hasReportOrProblem || (selectedZone == nil && (view?.snapshot != nil || view?.problem != nil || graceElapsed))
+    }
+}
+
 private extension LiveHouse {
     func applyScalarDeltaIfEligible(_ body: [String: JSONValue]) -> Bool {
         guard active && connected && !full && !readingAll, let snapshot else { return false }
@@ -226,13 +251,16 @@ public actor LiveHouse {
         var maxRetry: Duration = .seconds(60)
     }
 
-    public init(client: DaemonClient) { self.init(client: client, timing: Timing()) }
-    init(client: DaemonClient, timing: Timing) {
+    public init(client: DaemonClient, initialSnapshot: HouseSnapshot? = nil) {
+        self.init(client: client, timing: Timing(), initialSnapshot: initialSnapshot)
+    }
+    init(client: DaemonClient, timing: Timing, initialSnapshot: HouseSnapshot? = nil) {
         self.client = client; self.timing = timing
+        self.snapshot = initialSnapshot
         feedDelay = timing.firstRetry; readDelay = timing.firstRetry
         let pair = AsyncStream<LiveHouseView>.makeStream(bufferingPolicy: .bufferingNewest(1))
         updates = pair.stream; output = pair.continuation
-        output.yield(LiveHouseView(snapshot: nil, phase: .suspended, problem: nil))
+        output.yield(LiveHouseView(snapshot: initialSnapshot, phase: .suspended, problem: nil))
         output.onTermination = { @Sendable [weak self] _ in Task { await self?.stop() } }
     }
 

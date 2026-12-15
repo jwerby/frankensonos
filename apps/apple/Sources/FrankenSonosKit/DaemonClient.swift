@@ -152,6 +152,13 @@ private final class SSEStreamDelegate: NSObject, URLSessionDataDelegate, @unchec
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+        lock.lock()
+        let isFinished = finished
+        lock.unlock()
+        guard !isFinished else {
+            completionHandler(.cancel)
+            return
+        }
         guard let http = response as? HTTPURLResponse, http.statusCode == 200,
               http.value(forHTTPHeaderField: "Content-Type")?.lowercased().hasPrefix("text/event-stream") == true else {
             completionHandler(.cancel)
@@ -262,7 +269,7 @@ public struct URLSessionTransport: DaemonTransport {
             configuration.httpCookieStorage = nil
             configuration.urlCredentialStorage = nil
             configuration.urlCache = nil
-            configuration.timeoutIntervalForResource = 3_600
+            configuration.timeoutIntervalForResource = 0
             let delegate = SSEStreamDelegate(continuation: continuation)
             let sseSession = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
             let dataTask = sseSession.dataTask(with: request)

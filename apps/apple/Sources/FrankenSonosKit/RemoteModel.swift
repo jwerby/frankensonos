@@ -112,6 +112,7 @@ public struct RemoteResult: Identifiable, Sendable {
     private var catalogScenePending: UUID?
     private var stopped = false
     private var choseInitialRoom = false
+    private var cachedSnapshotTimestamp: Date?
     private var timelineFrozenAt: Date?
 
     public var selectedZone: Zone? {
@@ -161,9 +162,9 @@ public struct RemoteResult: Identifiable, Sendable {
     public var canManageScenes: Bool { canSchedule && panel == .scenes && scenesObservedAt != nil && !panelLoading }
     public var undoInProgress: Bool { undoAction }
 
-    public init(client: DaemonClient) {
+    public init(client: DaemonClient, initialSnapshot: HouseSnapshot? = nil, initialRoom: RoomID? = nil) {
         self.client = client
-        live = LiveHouse(client: client)
+        live = LiveHouse(client: client, initialSnapshot: initialSnapshot)
         commands = CommandReviewSession(client: client)
         preferences = DJPreferencesWorkflow(client: client, commands: commands)
         playlistManagement = SonosPlaylistManagementWorkflow(client: client, commands: commands)
@@ -204,6 +205,18 @@ public struct RemoteResult: Identifiable, Sendable {
             guard let self else { return }
             if self.panel == .favorites || self.panel == .library {
                 self.invalidatePanel(); self.refreshPanel()
+            }
+        }
+        if let initialSnapshot {
+            house = LiveHouseView(snapshot: initialSnapshot, phase: .suspended, problem: nil)
+            timelineFrozenAt = initialSnapshot.observedAt
+            cachedSnapshotTimestamp = initialSnapshot.observedAt
+            if let initialRoom, initialSnapshot.zones.contains(where: { $0.rooms.contains(initialRoom) }) {
+                selectedRoom = initialRoom
+                choseInitialRoom = true
+            } else if let first = initialSnapshot.zones.first {
+                selectedRoom = first.id
+                choseInitialRoom = true
             }
         }
     }
@@ -694,6 +707,13 @@ public struct RemoteResult: Identifiable, Sendable {
         let oldZone = selectedZone
         let previous = house
         house = value
+        if let cachedTimestamp = cachedSnapshotTimestamp, value.isConnected,
+           let snapshot = value.snapshot, snapshot.observedAt != cachedTimestamp {
+            cachedSnapshotTimestamp = nil
+            if selectedZone == nil, let first = snapshot.zones.first {
+                selectedRoom = first.id
+            }
+        }
         if value.isConnected != previous?.isConnected || value.panelRevision != (previous?.panelRevision ?? 0) {
             closeQueueCopy()
         }

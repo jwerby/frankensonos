@@ -111,7 +111,14 @@ import FrankenSonosKit
                 roomContext
                 connectionStatus
                 notices
-                if tab == .listen && (model.selectedZone == nil || model.findingSpeakers || model.discoveryReport != nil || model.discoveryProblem != nil) {
+                if tab == .listen && ConnectionBannerPolicy.shouldShowDiscoveryPrompt(
+                    active: model.active,
+                    view: model.house,
+                    selectedZone: model.selectedZone,
+                    findingSpeakers: model.findingSpeakers,
+                    hasReportOrProblem: model.discoveryReport != nil || model.discoveryProblem != nil,
+                    graceElapsed: bridge.reconnectGraceElapsed
+                ) {
                     SpeakerDiscoveryPanel(bridge: bridge)
                 }
                 switch tab {
@@ -231,16 +238,11 @@ import FrankenSonosKit
     }
 
     private var shouldShowConnectionStatus: Bool {
-        !model.active
-            || model.house?.isConnected != true
-            || model.house?.snapshot == nil
-            || model.house?.problem != nil
-            || model.house?.phase == .retrying
-            || (model.house?.snapshot?.failures.isEmpty == false)
+        ConnectionBannerPolicy.shouldShowBanner(active: model.active, view: model.house, graceElapsed: bridge.reconnectGraceElapsed)
     }
 
     private var showsStaleLabels: Bool {
-        !model.active || model.house?.isConnected != true || model.house?.phase == .retrying
+        ConnectionBannerPolicy.shouldShowStaleLabels(active: model.active, view: model.house, graceElapsed: bridge.reconnectGraceElapsed)
     }
 
     private func runImmediateAction(_ work: @escaping @MainActor () async throws -> Void) {
