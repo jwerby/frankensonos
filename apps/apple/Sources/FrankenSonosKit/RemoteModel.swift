@@ -156,6 +156,12 @@ public struct RemoteResult: Identifiable, Sendable {
     public func setMuteImmediately(_ muted: Bool, room: String, in zone: Zone) async throws -> CommandReceipt {
         try await client.setMute(muted, room: room, in: zone)
     }
+    public func playSourceImmediately(_ uri: String, title: String?, in zone: Zone) async throws -> CommandReceipt {
+        try await client.playSource(uri, title: title, in: zone)
+    }
+    public func queueAddImmediately(_ uri: String, title: String?, next: Bool, in zone: Zone) async throws -> CommandReceipt {
+        try await client.queueAdd(uri, title: title, next: next, in: zone)
+    }
     public var canPrepare: Bool { canSchedule && selectedZone != nil }
     public var canSchedule: Bool { active && !stopped && !preferences.isEngaged && !playlistManagement.isEngaged && !favoriteManagement.isEngaged && !announcements.isEngaged && actionPhase == .idle && review == nil && scheduleReview == nil && undoReview == nil && sceneMutationReview == nil }
     public var canManageSchedules: Bool { canSchedule && panel == .schedules && schedulesObservedAt != nil && !panelLoading }

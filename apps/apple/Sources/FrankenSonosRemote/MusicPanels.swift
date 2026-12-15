@@ -3,9 +3,14 @@ import SwiftUI
 import FrankenSonosKit
 
 private enum MusicLibraryMode: String, CaseIterable {
-    case saved, searchSaved, spotify
+    case appleMusic, spotify, saved, searchSaved
     var title: String {
-        switch self { case .saved: "Browse saved"; case .searchSaved: "Search saved"; case .spotify: "Spotify online" }
+        switch self {
+        case .appleMusic: "Apple Music"
+        case .spotify: "Spotify"
+        case .saved: "Saved"
+        case .searchSaved: "Search"
+        }
     }
 }
 
@@ -93,15 +98,29 @@ private enum MusicLibraryMode: String, CaseIterable {
 
 @MainActor struct MusicPanels: View {
     @ObservedObject var bridge: RemoteBridge
+    @AppStorage("frankensonos.preferredMusicService") private var preferredServiceRaw = PreferredMusicService.both.rawValue
     @State private var search = ""
     @State private var source = ""
     @State private var mood = ""
     @State private var minutes = 60
-    @State private var libraryMode: MusicLibraryMode = .saved
+    @State private var libraryMode: MusicLibraryMode = .appleMusic
     @State private var selectingQueueBlock = false
     @State private var queueSelectionRefreshID = UUID()
     private var model: RemoteModel { bridge.model }
+    private var preferredService: PreferredMusicService {
+        PreferredMusicService(rawValue: preferredServiceRaw) ?? .both
+    }
+    private var visibleLibraryModes: [MusicLibraryMode] {
+        MusicLibraryMode.allCases.filter { mode in
+            switch mode {
+            case .appleMusic: preferredService.includesAppleMusic
+            case .spotify: preferredService.includesSpotify
+            case .saved, .searchSaved: true
+            }
+        }
+    }
     private var ready: Bool { model.canPrepare && !model.panelLoading }
+    private var appleMusicVisible: Bool { model.panel == .library && libraryMode == .appleMusic }
     private var catalogVisible: Bool { model.panel == .library && libraryMode == .saved }
     private var spotifyVisible: Bool { model.panel == .library && libraryMode == .spotify }
     private var panelLoading: Bool { spotifyVisible ? bridge.spotifySearch.loading : catalogVisible ? bridge.catalog.loading : model.panelLoading }
@@ -145,7 +164,7 @@ private enum MusicLibraryMode: String, CaseIterable {
                 .disabled(!canRefresh)
                 .accessibilityLabel(spotifyVisible ? "Search Spotify again" : "Refresh \(panelTitle.lowercased())")
             }
-            if let problem = model.panelProblem, !catalogVisible && !spotifyVisible {
+            if let problem = model.panelProblem, !catalogVisible && !spotifyVisible && !appleMusicVisible {
                 Label(problem, systemImage: "exclamationmark.circle")
                     .font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true).remoteCard()
@@ -640,18 +659,10 @@ private enum MusicLibraryMode: String, CaseIterable {
 
     private var libraryPanel: some View {
         VStack(alignment: .leading, spacing: 16) {
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .firstTextBaseline, spacing: 12) {
-                    libraryModeDescription
-                    Spacer(minLength: 0)
-                    libraryModeButton
-                }
-                VStack(alignment: .leading, spacing: 10) {
-                    libraryModeDescription
-                    libraryModeButton
-                }
-            }
-            if libraryMode == .spotify { SpotifySearchPanel(bridge: bridge) }
+            libraryModeButton
+            libraryModeDescription
+            if libraryMode == .appleMusic { AppleMusicPanel(bridge: bridge) }
+            else if libraryMode == .spotify { SpotifySearchPanel(bridge: bridge) }
             else if libraryMode == .saved { LibraryBrowserPanel(bridge: bridge) }
             else if model.selectedZone != nil { librarySearchPanel }
             else {
@@ -660,18 +671,27 @@ private enum MusicLibraryMode: String, CaseIterable {
             }
             sourceEntry
         }
+        .onAppear { reconcileLibraryMode() }
+        .onChange(of: preferredServiceRaw) { _, _ in reconcileLibraryMode() }
+    }
+
+    private func reconcileLibraryMode() {
+        if !visibleLibraryModes.contains(libraryMode) {
+            libraryMode = visibleLibraryModes.first ?? .saved
+        }
     }
 
     private var libraryModeDescription: some View {
-        Text(libraryMode == .spotify ? "Find music and podcasts on Spotify"
+        Text(libraryMode == .appleMusic ? "Search Apple Music or browse your library"
+             : libraryMode == .spotify ? "Find music and podcasts on Spotify"
              : libraryMode == .saved ? "Albums, tracks and playlists" : "Your saved library and this household’s favorites")
             .font(.subheadline).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }
 
     private var libraryModeButton: some View {
         Picker("Music collection", selection: $libraryMode) {
-            ForEach(MusicLibraryMode.allCases, id: \.self) { Text($0.title).tag($0) }
-        }.pickerStyle(.menu)
+            ForEach(visibleLibraryModes, id: \.self) { Text($0.title).tag($0) }
+        }.pickerStyle(.segmented)
     }
 
     private var librarySearchPanel: some View {
@@ -731,7 +751,7 @@ private enum MusicLibraryMode: String, CaseIterable {
     private var sourceEntry: some View {
         DisclosureGroup {
             VStack(alignment: .leading, spacing: 12) {
-                TextField("Spotify link or supported source URI", text: $source)
+                TextField("Apple Music or Spotify link, or source URI", text: $source)
                     .textFieldStyle(.roundedBorder).accessibilityLabel("Music source link")
                     #if os(iOS)
                     .keyboardType(.URL)

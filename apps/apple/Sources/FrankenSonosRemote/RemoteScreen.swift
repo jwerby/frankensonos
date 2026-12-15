@@ -8,13 +8,14 @@ import FrankenSonosKit
     let openActivity: () -> Void
     let disconnect: () -> Void
     @State private var destination: Destination = .listen
-    @State private var musicPanel: RemoteModel.Panel = .favorites
+    @State private var musicPanel: RemoteModel.Panel = .library
     @State private var housePanel: RemoteModel.Panel = .scenes
     @State private var showRooms = false
     @State private var showConnection = false
     @State private var showDiagnostics = false
     @State private var pauseFadeSeconds: UInt32 = 10
     @State private var quickActionError: String?
+    @AppStorage("frankensonos.preferredMusicService") private var preferredServiceRaw = PreferredMusicService.both.rawValue
     private var model: RemoteModel { bridge.model }
 
     private enum Destination: String, CaseIterable {
@@ -141,7 +142,7 @@ import FrankenSonosKit
                         }.buttonStyle(.bordered)
                     } else { noRoom }
                 case .music:
-                    panelPicker("Music", selection: $musicPanel, choices: [.favorites, .sonosPlaylists, .lineIn, .library, .queue])
+                    panelPicker("Music", selection: $musicPanel, choices: [.library, .favorites, .sonosPlaylists, .queue, .lineIn])
                     if model.panel == .queue, let zone = model.selectedZone {
                         PlaybackOrderPanel(bridge: bridge, zone: zone)
                     }
@@ -170,7 +171,13 @@ import FrankenSonosKit
                     }
                     VStack(alignment: .leading, spacing: 14) {
                         Text("Your music account and history").font(.headline)
-                        Button("Spotify & library", systemImage: "music.note.list", action: openSpotify)
+                        Picker("Music services", selection: $preferredServiceRaw) {
+                            ForEach(PreferredMusicService.allCases, id: \.self) { service in
+                                Text(service.title).tag(service.rawValue)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        Button("Music services & library", systemImage: "music.note.list", action: openSpotify)
                             .buttonStyle(.bordered).disabled(!model.canSchedule)
                         Button("Activity & listening history", systemImage: "clock.arrow.circlepath", action: openActivity)
                             .buttonStyle(.bordered).disabled(!model.canSchedule)
@@ -192,7 +199,7 @@ import FrankenSonosKit
                         .disabled(!model.canPrepare)
                     Button("Refresh house", systemImage: "arrow.clockwise") { model.refresh() }
                         .disabled(!model.active)
-                    Button("Spotify & library", systemImage: "music.note.list", action: openSpotify)
+                    Button("Music services & library", systemImage: "music.note.list", action: openSpotify)
                         .disabled(!model.canSchedule)
                     Button("Activity & history", systemImage: "clock.arrow.circlepath", action: openActivity)
                         .disabled(!model.canSchedule)
@@ -587,12 +594,31 @@ import FrankenSonosKit
         .presentationDetents([.medium, .large])
     }
 
+    private var preferredService: PreferredMusicService {
+        PreferredMusicService(rawValue: preferredServiceRaw) ?? .both
+    }
+
+    private func panelTitle(_ panel: RemoteModel.Panel) -> String {
+        switch panel {
+        case .library:
+            switch preferredService {
+            case .appleMusic: "Apple Music"
+            case .spotify: "Spotify"
+            case .both: "Browse"
+            }
+        case .queue: "Up next"
+        case .sonosPlaylists: "Sonos"
+        case .lineIn: "Line-in"
+        default: panel.rawValue.capitalized
+        }
+    }
+
     private func panelPicker(_ title: String, selection: Binding<RemoteModel.Panel>, choices: [RemoteModel.Panel]) -> some View {
         Picker(title, selection: Binding(get: { selection.wrappedValue }, set: { panel in
             selection.wrappedValue = panel; model.show(panel)
         })) {
             ForEach(choices, id: \.self) { panel in
-                Text(panel == .queue ? "Up next" : panel == .sonosPlaylists ? "Sonos" : panel == .lineIn ? "Line-in" : panel.rawValue.capitalized).tag(panel)
+                Text(panelTitle(panel)).tag(panel)
             }
         }.pickerStyle(.segmented)
     }
@@ -690,7 +716,7 @@ import FrankenSonosKit
 
     @ViewBuilder private var requestDetails: some View {
         switch review.command {
-        case .playSource(let uri), .queueAdd(let uri, _):
+        case .playSource(let uri, _), .queueAdd(let uri, _, _):
             Text(uri).font(.callout.monospaced()).textSelection(.enabled)
         case .volume(_, let room):
             Text("Room: \(RoomID(household: review.zone.household, room: room ?? review.zone.coordinatorRoom).address)")

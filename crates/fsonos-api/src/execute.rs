@@ -540,6 +540,17 @@ fn play<T: Transport + ?Sized>(
 ) -> Result<Option<control::QueueReplacement>, Failure> {
     validate_playable_source(source_uri)?;
     let title = title.unwrap_or(source_uri);
+    if fsonos_proto::didl::AppleMusicKind::parse(source_uri).is_some() {
+        return control::play_apple_music(
+            transport,
+            households,
+            coordinator,
+            source_uri,
+            title,
+            receipt,
+        )
+        .map_err(spotify_failure);
+    }
     if source_uri.starts_with("spotify:track:") {
         return control::play_spotify_track(transport, households, coordinator, source_uri, title)
             .map(|()| None)
@@ -584,6 +595,10 @@ pub(crate) fn spotify_failure(e: CoreError) -> Failure {
         CoreError::NoSpotifyFavorite => Failure::new(
             ErrorCode::RenderParamsMissing,
             "this group has no usable Spotify track template in its favorites or current playback",
+        ),
+        CoreError::NoAppleMusicFavorite => Failure::new(
+            ErrorCode::RenderParamsMissing,
+            "this household has no Apple Music favorite or current playback to learn its account settings from",
         ),
         CoreError::RenderParamsStale => Failure::new(
             ErrorCode::RenderParamsStale,

@@ -42,7 +42,7 @@ extension NativeCommand {
         case .cachedTracks(let selection): selection.target == nil
         case .sonosPlaylistTracks(let selection): selection.target == nil
         case .playlistTrack(let selection): selection.isQueueAdd
-        case .playSource(let uri):
+        case .playSource(let uri, _):
             if let canonical = try? SceneDefinition.sourceURI(uri) {
                 SpotifyCatalogKind.artist.contains(canonical) || SpotifyCatalogKind.show.contains(canonical)
             } else { false }
@@ -52,7 +52,7 @@ extension NativeCommand {
 
     var sourceQueueNeedsOccurrence: Bool {
         switch self {
-        case .queueAdd(_, let next): next
+        case .queueAdd(_, let next, _): next
         case .queueFavorite(let favorite): favorite.next
         case .sonosPlaylist(let selection): selection.action != .append
         case .sonosPlaylistTracks(let selection): selection.action != .append

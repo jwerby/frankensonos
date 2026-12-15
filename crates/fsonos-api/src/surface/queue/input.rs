@@ -7,7 +7,7 @@ use fsonos_core::favorites::{self, Favorite, FavoriteKind};
 use fsonos_core::policy::Client;
 use fsonos_core::{HouseholdState, control, favorite_queue, playlists};
 use fsonos_proto::Transport;
-use fsonos_proto::didl::{SpotifyBare, SpotifyContainer};
+use fsonos_proto::didl::{AppleMusicKind, SpotifyBare, SpotifyContainer};
 use fsonos_types::PlayerId;
 use serde::{Deserialize, Serialize};
 
@@ -66,11 +66,13 @@ impl QueueRequest {
                 if normalized.source_uri.starts_with("spotify:track:")
                     || SpotifyContainer::of(&normalized.source_uri).is_some()
                     || SpotifyBare::of(&normalized.source_uri).is_some()
+                    || AppleMusicKind::parse(&normalized.source_uri)
+                        .is_some_and(|(kind, _)| kind.is_queueable())
                 {
                     Ok(())
                 } else {
                     Err(Failure::invalid(
-                        "source_uri must name a Spotify track, album, playlist, artist, episode or show; use favorite or playlist for native sources",
+                        "source_uri must name a Spotify or Apple Music track, album or playlist (or Spotify artist, episode or show); use favorite or playlist for native sources",
                     ))
                 }
             }

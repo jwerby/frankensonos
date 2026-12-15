@@ -935,7 +935,9 @@ const MAX_HTTP_CONNECTIONS: usize = 256;
 /// daemon tolerates: the players' own server stalls at four
 /// (`scripts/wedge-probe.py`), and a caller that opens sockets without
 /// finishing them must not take the API down with it.
-const LISTENER_WORKERS: usize = 16;
+fn listener_workers() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8))
+}
 
 /// The runtime a listener serves on. Its workers only move bytes: each HTTP
 /// route, and each MCP tool that can take long, runs on a thread of its own
@@ -943,9 +945,9 @@ const LISTENER_WORKERS: usize = 16;
 /// fade, a DJ start that asks Spotify) holds none of them.
 fn listener_runtime() -> anyhow::Result<asupersync::runtime::Runtime> {
     asupersync::runtime::RuntimeBuilder::multi_thread()
-        .worker_threads(LISTENER_WORKERS)
+        .worker_threads(listener_workers())
         .with_reactor(asupersync::runtime::reactor::create_reactor().context("create I/O reactor")?)
-        .blocking_threads(0, 16)
+        .blocking_threads(0, 8)
         .build()
         .context("build the listener runtime")
 }

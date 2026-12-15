@@ -15,7 +15,7 @@ use fsonos_core::actions::{self, QueuedBefore};
 use fsonos_core::policy::Client;
 use fsonos_core::{CoreError, control};
 use fsonos_proto::ProtoError;
-use fsonos_proto::didl::{SpotifyBare, SpotifyContainer};
+use fsonos_proto::didl::{AppleMusicKind, SpotifyBare, SpotifyContainer};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 
@@ -231,10 +231,11 @@ impl Surface {
         let uri = asked.source_uri;
         if !(uri.starts_with("spotify:track:")
             || SpotifyContainer::of(&uri).is_some()
-            || SpotifyBare::of(&uri).is_some())
+            || SpotifyBare::of(&uri).is_some()
+            || AppleMusicKind::parse(&uri).is_some_and(|(kind, _)| kind.is_queueable()))
         {
             return Err(Failure::invalid(format!(
-                "only a Spotify track, album, playlist, artist, episode or show can be queued, not {uri}"
+                "only a Spotify or Apple Music track, album, or playlist (or Spotify artist, episode or show) can be queued, not {uri}"
             )));
         }
         let households = self.households()?;
@@ -358,6 +359,8 @@ fn enqueue_source<T: fsonos_proto::Transport + ?Sized>(
             next,
             destination,
         )
+    } else if AppleMusicKind::parse(source_uri).is_some() {
+        control::enqueue_apple_music(transport, households, coordinator, source_uri, title, next)
     } else {
         control::enqueue_spotify(transport, households, coordinator, source_uri, title, next)
     }

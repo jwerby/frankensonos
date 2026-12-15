@@ -1,14 +1,17 @@
 #if os(macOS) || os(iOS)
 import SwiftUI
 import FrankenSonosKit
+#if canImport(MusicKit)
+import MusicKit
+#endif
 
 @MainActor struct SpotifySetupButton: View {
     @ObservedObject var bridge: RemoteBridge
     @Binding var isPresented: Bool
     var body: some View {
-        Button("Spotify & Library", systemImage: "music.note.list") { isPresented = true }
+        Button("Music services & library", systemImage: "music.note.list") { isPresented = true }
             .disabled(!bridge.model.canSchedule)
-            .help("Connect the daemon to your Spotify library. No selected speaker is required.")
+            .help("Configure Apple Music and Spotify for FrankenSonos. No selected speaker is required.")
     }
 }
 
@@ -16,23 +19,34 @@ import FrankenSonosKit
     @ObservedObject var bridge: RemoteBridge
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
+    @AppStorage("frankensonos.preferredMusicService") private var preferredServiceRaw = PreferredMusicService.both.rawValue
     @State private var callback = ""
     @State private var replacePending = false
     @State private var browserFailure: String?
     @State private var browserRequest = UUID()
+    #if canImport(MusicKit)
+    @State private var appleMusicStatus: MusicAuthorization.Status = MusicAuthorization.currentStatus
+    #endif
     private var model: SpotifySetupModel { bridge.spotify }
+    private var preferredService: PreferredMusicService {
+        PreferredMusicService(rawValue: preferredServiceRaw) ?? .both
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
-                Label("Spotify & your DJ library", systemImage: "music.note.list").font(.title2.bold())
+                Label("Music services & library", systemImage: "music.note.list").font(.title2.bold())
                 Spacer()
                 Button { dismiss() } label: { Image(systemName: "xmark").frame(width: 44, height: 44) }
-                    .buttonStyle(.plain).keyboardShortcut(.cancelAction).accessibilityLabel("Close Spotify setup")
+                    .buttonStyle(.plain).keyboardShortcut(.cancelAction).accessibilityLabel("Close music services setup")
             }
             Text(bridge.endpoint).font(.caption).textSelection(.enabled)
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
+                    musicServiceSection
+                    if preferredService.includesAppleMusic {
+                        appleMusicSection
+                    }
                     if !model.active { Text("Setup suspended. Displayed observations may be stale.") }
                     if let result = model.result {
                         GroupBox(result.title) {
@@ -43,9 +57,11 @@ import FrankenSonosKit
                             }.frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
-                    signIn
-                    library
-                    Text("These actions affect the selected daemon's account and cache, not a selected room. They do not start music, change your Spotify library, or configure the speakers' Spotify service linkage.")
+                    if preferredService.includesSpotify {
+                        signIn
+                        library
+                    }
+                    Text("Apple Music streams through your Sonos household’s linked Apple Music account (`sid=204`). Spotify settings affect the selected daemon’s account and cache, not a specific room.")
                         .font(.callout).foregroundStyle(.secondary)
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -65,7 +81,12 @@ import FrankenSonosKit
         #endif
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
-        .onAppear { model.resume() }
+        .onAppear {
+            #if canImport(MusicKit)
+            appleMusicStatus = MusicAuthorization.currentStatus
+            #endif
+            model.resume()
+        }
         .onDisappear { browserRequest = UUID(); callback = ""; model.suspend() }
         .onChange(of: model.active) { _, active in if !active { callback = "" } }
         .onChange(of: model.consent) { _, consent in if consent == nil { callback = "" } }
@@ -77,6 +98,63 @@ import FrankenSonosKit
             Text("The earlier browser flow will no longer complete. This creates a new consent link on the daemon; it does not open a browser automatically.")
         }
     }
+
+    private var musicServiceSection: some View {
+        GroupBox("Music services") {
+            VStack(alignment: .leading, spacing: 10) {
+                Picker("Music services", selection: $preferredServiceRaw) {
+                    ForEach(PreferredMusicService.allCases, id: \.self) { service in
+                        Text(service.title).tag(service.rawValue)
+                    }
+                }
+                .pickerStyle(.segmented)
+                Text("Choose whether Apple Music, Spotify, or both appear in the Music tab.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var appleMusicSection: some View {
+        GroupBox("Apple Music (MusicKit)") {
+            VStack(alignment: .leading, spacing: 10) {
+                #if canImport(MusicKit)
+                HStack {
+                    Text("Status").font(.subheadline)
+                    Spacer()
+                    Text(appleMusicStatusText).font(.subheadline.bold())
+                }
+                if appleMusicStatus == .denied {
+                    Text("Enable Media & Apple Music access for FrankenSonos in iOS Settings.")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if appleMusicStatus != .authorized && appleMusicStatus != .restricted {
+                    Button("Connect Apple Music", systemImage: "music.note") {
+                        Task { @MainActor in
+                            appleMusicStatus = await MusicAuthorization.request()
+                        }
+                    }
+                    .buttonStyle(.borderedProminent).foregroundStyle(RemoteStyle.accentInk)
+                }
+                #else
+                Text("MusicKit is not available on this platform.")
+                    .font(.caption).foregroundStyle(.secondary)
+                #endif
+                Text("Plays through your Sonos household’s linked Apple Music account (`sid=204`).")
+                    .font(.caption).foregroundStyle(.secondary)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    #if canImport(MusicKit)
+    private var appleMusicStatusText: String {
+        switch appleMusicStatus {
+        case .authorized: "Authorized"
+        case .notDetermined: "Not connected"
+        case .denied: "Denied"
+        case .restricted: "Restricted"
+        @unknown default: "Unknown"
+        }
+    }
+    #endif
 
     private var signIn: some View {
         GroupBox("1. Connect Spotify on the daemon") {

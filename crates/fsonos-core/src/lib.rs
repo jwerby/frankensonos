@@ -95,6 +95,10 @@ pub enum CoreError {
     Store(String),
     #[error("this group has no usable Spotify track template in its favorites or current playback")]
     NoSpotifyFavorite,
+    #[error(
+        "this household has no Apple Music favorite or current track to learn its account settings from"
+    )]
+    NoAppleMusicFavorite,
     /// The renderer refused a Spotify render with UPnP 800, the parameters
     /// were relearned from favorites or current native playback and retried
     /// once, and it still failed. Remedy: re-link Spotify in that

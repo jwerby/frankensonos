@@ -18,8 +18,8 @@ public enum NativeCommand: Equatable, Sendable {
     case adjustGroupVolume(by: Int)
     case fadeVolume(Int, room: String, seconds: UInt32), fadePause(seconds: UInt32)
     case seek(UInt32)
-    case playSource(String), playFavorite(String)
-    case queueAdd(String, next: Bool)
+    case playSource(String, title: String? = nil), playFavorite(String)
+    case queueAdd(String, next: Bool, title: String? = nil)
     case queueFavorite(FavoriteQueue)
     case sonosPlaylist(SonosPlaylistSelection)
     case sonosPlaylistTracks(SonosPlaylistTracksSelection)
@@ -57,9 +57,11 @@ public enum NativeCommand: Equatable, Sendable {
         case .fadePause(let seconds): "Fade out and pause over \(seconds) seconds"
         case .seek: "Seek within this track"
         case .tvInput: "Select TV audio"
-        case .playSource: "Play this source"
+        case .playSource(_, let title):
+            Self.titled("Play ", fallback: "Play this source", raw: title)
         case .playFavorite: "Play this favorite"
-        case .queueAdd(_, let next): next ? "Queue next" : "Add to queue"
+        case .queueAdd(_, let next, let title):
+            Self.titled(next ? "Queue next: " : "Add to queue: ", fallback: next ? "Queue next" : "Add to queue", raw: title)
         case .queueFavorite(let favorite): favorite.title
         case .sonosPlaylist(let selection): selection.title
         case .sonosPlaylistTracks(let selection): selection.title
@@ -99,7 +101,7 @@ public enum NativeCommand: Equatable, Sendable {
     }
     public var explanation: String {
         switch self {
-        case .queueAdd(let uri, _): Self.sourceExplanation(uri, queued: true)
+        case .queueAdd(let uri, _, _): Self.sourceExplanation(uri, queued: true)
         case .queueFavorite(let favorite): favorite.explanation
         case .sonosPlaylist(let selection): selection.explanation
         case .sonosPlaylistTracks(let selection): selection.explanation
@@ -133,10 +135,16 @@ public enum NativeCommand: Equatable, Sendable {
         case .sleep: "Changes this group’s sleep timer, not the remote’s lifetime. The daemon or speaker owns the deadline; its reply says whether a fade is available. Cancellation does not resume playback."
         case .seek: "Checks the current track before seeking. Does not resume paused music."
         case .tvInput: "Switches this group to the optical or HDMI input on its home theater speaker. The TV can be off when you select it."
-        case .playSource(let uri): Self.sourceExplanation(uri, queued: false)
+        case .playSource(let uri, _): Self.sourceExplanation(uri, queued: false)
         case .playFavorite, .djStart: "Replaces what this group plays and can change its queue. The daemon applies playback volume caps."
         default: "Controls the selected group's coordinator. Other households remain independent."
         }
+    }
+
+    private static func titled(_ prefix: String, fallback: String, raw: String?) -> String {
+        guard let raw else { return fallback }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? fallback : prefix + trimmed
     }
 
     private static func sourceExplanation(_ uri: String, queued: Bool) -> String {
@@ -220,6 +228,13 @@ public enum NativeCommand: Equatable, Sendable {
             try require(!value.isEmpty && value.utf8.count <= 4_096 && !value.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains), "Enter a complete music source.")
             return value
         }
+        func optionalTitle(_ raw: String?) throws -> String? {
+            guard let raw else { return nil }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            try require(!trimmed.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains), "Title contains invalid characters.")
+            return String(trimmed.prefix(256))
+        }
         if let room {
             try require(zone.members.contains(room), "The room no longer belongs to this group.")
             body["zone"] = .string(RoomID(household: zone.household, room: room).address)
@@ -254,10 +269,13 @@ public enum NativeCommand: Equatable, Sendable {
             path = ["pause", "fade"]; body["fade_secs"] = .integer(Int64(seconds))
         case .seek(let secs): path = ["seek"]; body["to_secs"] = .integer(Int64(secs))
         case .tvInput: path = ["tv-input"]
-        case .playSource(let uri): path = ["play"]; body["source_uri"] = .string(try source(uri))
+        case .playSource(let uri, let title):
+            path = ["play"]; body["source_uri"] = .string(try source(uri))
+            if let title = try optionalTitle(title) { body["title"] = .string(title) }
         case .playFavorite(let favorite): path = ["play", "favorite"]; body["favorite"] = .string(try source(favorite))
-        case .queueAdd(let uri, let next):
+        case .queueAdd(let uri, let next, let title):
             path = ["queue"]; body["source_uri"] = .string(try source(uri)); body["next"] = .bool(next)
+            if let title = try optionalTitle(title) { body["title"] = .string(title) }
         case .queueFavorite(let favorite):
             path = ["queue"]; body = try favorite.fields(in: zone)
         case .sonosPlaylist(let selection):
@@ -354,7 +372,7 @@ public enum NativeCommand: Equatable, Sendable {
             // Tone is per speaker; order applies to the queue, not its current
             // track. The setting/source/DJ preflight is checked separately.
             matches = true
-        case .queueAdd(_, let next): matches = !next || before.samePlayback(as: current)
+        case .queueAdd(_, let next, _): matches = !next || before.samePlayback(as: current)
         case .queueFavorite(let favorite): matches = !favorite.next || before.samePlayback(as: current)
         case .sonosPlaylist(let selection): matches = selection.action == .append || before.samePlayback(as: current)
         case .sonosPlaylistTracks(let selection):

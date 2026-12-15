@@ -9,7 +9,7 @@
 //! unchanged for the core and the speaker to judge.
 
 use fastapi::{JsonSchema, fastapi_openapi};
-use fsonos_proto::didl::{SpotifyBare, SpotifyContainer};
+use fsonos_proto::didl::{AppleMusicKind, SpotifyBare, SpotifyContainer};
 use serde::{Deserialize, Serialize};
 
 use crate::failure::{ErrorCode, Failure};
@@ -293,14 +293,24 @@ pub fn normalize_source_uri(raw: &str) -> Result<String, Failure> {
     }
     match scheme.to_ascii_lowercase().as_str() {
         "spotify" => spotify_uri(uri, rest),
-        "http" | "https" => match spotify_web_link(rest) {
-            Some(link) => link.map_err(|why| {
-                Failure::invalid(format!(
-                    "source_uri {uri:?} is not a playable Spotify link: {why}"
-                ))
-            }),
-            None => Ok(uri.to_string()),
-        },
+        "applemusic" => apple_music_uri(uri),
+        "http" | "https" => {
+            if let Some(link) = spotify_web_link(rest) {
+                link.map_err(|why| {
+                    Failure::invalid(format!(
+                        "source_uri {uri:?} is not a playable Spotify link: {why}"
+                    ))
+                })
+            } else if let Some(link) = apple_music_web_link(rest) {
+                link.map_err(|why| {
+                    Failure::invalid(format!(
+                        "source_uri {uri:?} is not a playable Apple Music link: {why}"
+                    ))
+                })
+            } else {
+                Ok(uri.to_string())
+            }
+        }
         _ => Ok(uri.to_string()),
     }
 }
@@ -342,6 +352,7 @@ pub(crate) fn validate_playable_source(source_uri: &str) -> Result<(), Failure> 
     if !source_uri.starts_with("spotify:")
         || source_uri.starts_with("spotify:track:")
         || SpotifyContainer::of(source_uri).is_some()
+        || AppleMusicKind::parse(source_uri).is_some()
     {
         return Ok(());
     }
@@ -409,6 +420,69 @@ fn spotify_web_link(rest: &str) -> Option<Result<String, String>> {
         [kind, id] => canonical_spotify(kind, id),
         ["user", _, "playlist", id] => canonical_spotify("playlist", id),
         _ => Err("expected https://open.spotify.com/<kind>/<id>".to_string()),
+    })
+}
+
+fn canonical_apple_music(kind: &str, id: &str) -> Result<String, String> {
+    let raw = format!("applemusic:{kind}:{id}");
+    if let Some((parsed_kind, parsed_id)) = AppleMusicKind::parse(&raw) {
+        return Ok(format!("applemusic:{}:{parsed_id}", parsed_kind.as_str()));
+    }
+    Err(format!(
+        "Apple Music URI {raw:?} must be applemusic:track|librarytrack|album|playlist|station:<id>"
+    ))
+}
+
+fn apple_music_uri(uri: &str) -> Result<String, Failure> {
+    if let Some((kind, id)) = AppleMusicKind::parse(uri) {
+        return Ok(format!("applemusic:{}:{id}", kind.as_str()));
+    }
+    Err(Failure::invalid(format!(
+        "source_uri {uri:?} is not a playable Apple Music URI; expected applemusic:track|librarytrack|album|playlist|station:<id>"
+    )))
+}
+
+fn apple_music_web_link(rest: &str) -> Option<Result<String, String>> {
+    let after_slashes = rest.strip_prefix("//")?;
+    let (host, path_and_query) = after_slashes.split_once('/').unwrap_or((after_slashes, ""));
+    let host = host.to_ascii_lowercase();
+    if host != "music.apple.com" && host != "embed.music.apple.com" {
+        return None;
+    }
+    let without_fragment = path_and_query.split('#').next().unwrap_or_default();
+    let (path, query) = without_fragment
+        .split_once('?')
+        .unwrap_or((without_fragment, ""));
+    if let Some(song_id) = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("i="))
+        .filter(|v| !v.is_empty())
+    {
+        return Some(canonical_apple_music("track", song_id));
+    }
+    let mut segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if segments
+        .first()
+        .is_some_and(|s| s.len() == 2 && s.chars().all(|c| c.is_ascii_alphabetic()))
+    {
+        segments.remove(0);
+    }
+    Some(match segments.as_slice() {
+        [kind, id] | [kind, _, id] => {
+            let mapped = match kind.to_ascii_lowercase().as_str() {
+                "song" => "track",
+                "album" => "album",
+                "playlist" => "playlist",
+                "station" => "station",
+                other => {
+                    return Some(Err(format!(
+                        "unsupported Apple Music link kind {other:?}; expected song, album, playlist, or station"
+                    )));
+                }
+            };
+            canonical_apple_music(mapped, id)
+        }
+        _ => Err("expected https://music.apple.com/<cc>/<kind>/<slug>/<id>".to_string()),
     })
 }
 
@@ -533,6 +607,39 @@ mod tests {
         assert!(rejected("spotify:").contains("not a URI"));
         assert!(
             rejected(&format!("x-sonos-http:{}", "a".repeat(MAX_SOURCE_URI_LEN))).contains("limit")
+        );
+    }
+
+    #[test]
+    fn apple_music_uris_and_web_links_are_canonical() {
+        assert_eq!(
+            ok("applemusic:track:1440857781"),
+            "applemusic:track:1440857781"
+        );
+        assert_eq!(
+            ok("AppleMusic:Playlist:pl.u-Fixture01"),
+            "applemusic:playlist:pl.u-Fixture01"
+        );
+        assert_eq!(
+            ok("https://music.apple.com/us/album/example-song/1440857000?i=1440857781"),
+            "applemusic:track:1440857781"
+        );
+        assert_eq!(
+            ok("https://music.apple.com/us/album/example-album/1440857000"),
+            "applemusic:album:1440857000"
+        );
+        assert_eq!(
+            ok("https://music.apple.com/us/playlist/example-mix/pl.u-Fixture01"),
+            "applemusic:playlist:pl.u-Fixture01"
+        );
+        assert_eq!(
+            ok("https://music.apple.com/us/station/coffeeshop-radio/ra.522119780"),
+            "applemusic:station:ra.522119780"
+        );
+        assert!(rejected("applemusic:track:bad/id").contains("Apple Music"));
+        assert!(
+            rejected("https://music.apple.com/us/artist/example/12345")
+                .contains("unsupported Apple Music")
         );
     }
 }

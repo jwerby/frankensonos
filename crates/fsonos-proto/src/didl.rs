@@ -751,6 +751,360 @@ fn parse_object(node: roxmltree::Node<'_, '_>, kind: DidlKind) -> Result<DidlObj
     })
 }
 
+/// Parameters needed to render Apple Music items (`sid=204`, `SA_RINCON52231_...`)
+/// on a household, learned empirically from its favorites or current playback.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AppleMusicRenderParams {
+    pub sid: u32,
+    pub flags: u32,
+    pub sn: u32,
+    pub cdudn: String,
+    pub item_id_prefix: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppleMusicKind {
+    Track,
+    LibraryTrack,
+    Album,
+    Playlist,
+    Station,
+}
+
+impl AppleMusicKind {
+    /// Parse `applemusic:<kind>:<id>` (case-insensitive `<kind>`).
+    #[must_use]
+    pub fn parse(source_uri: &str) -> Option<(Self, &str)> {
+        let rest = source_uri
+            .split_once(':')
+            .and_then(|(scheme, r)| scheme.eq_ignore_ascii_case("applemusic").then_some(r))?;
+        let (kind_raw, id) = rest.split_once(':')?;
+        if id.is_empty()
+            || id.len() > 128
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        {
+            return None;
+        }
+        let kind = match kind_raw.to_ascii_lowercase().as_str() {
+            "track" => Self::Track,
+            "librarytrack" => Self::LibraryTrack,
+            "album" => Self::Album,
+            "playlist" => Self::Playlist,
+            "station" => Self::Station,
+            _ => return None,
+        };
+        Some((kind, id))
+    }
+
+    #[must_use]
+    pub const fn is_container(self) -> bool {
+        matches!(self, Self::Album | Self::Playlist)
+    }
+
+    #[must_use]
+    pub const fn is_queueable(self) -> bool {
+        !matches!(self, Self::Station)
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Track => "track",
+            Self::LibraryTrack => "librarytrack",
+            Self::Album => "album",
+            Self::Playlist => "playlist",
+            Self::Station => "station",
+        }
+    }
+}
+
+fn query_u32(query: &str, name: &str) -> Option<u32> {
+    query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix(name)?.strip_prefix('='))
+        .and_then(|v| v.parse::<u32>().ok())
+}
+
+fn apple_music_track_prefix(item_id: &str) -> Option<String> {
+    let lower = item_id.to_ascii_lowercase();
+    for marker in ["song%3a", "librarytrack%3a", "song:", "librarytrack:"] {
+        if let Some(pos) = lower.find(marker) {
+            return Some(item_id[..pos].to_string());
+        }
+    }
+    None
+}
+
+fn push_unique_am_params(out: &mut Vec<AppleMusicRenderParams>, candidate: AppleMusicRenderParams) {
+    if !out.contains(&candidate) {
+        out.push(candidate);
+    }
+}
+
+/// Collect Apple Music render templates observed in a household's favorites (`FV:2`),
+/// prioritizing track favorites (`x-sonos-http:song%3a...` / `librarytrack%3a...`) ahead
+/// of container/station fallbacks.
+#[must_use]
+pub fn apple_music_templates(favorites: &[DidlObject]) -> Vec<AppleMusicRenderParams> {
+    let mut track_templates = Vec::new();
+    let mut fallback_templates = Vec::new();
+    for fav in favorites {
+        let Some(res) = &fav.res else { continue };
+        let Ok(Some(item)) = fav.res_md_object() else {
+            continue;
+        };
+        let Some(desc) = item.desc.filter(|d| d.id == "cdudn" && !d.value.is_empty()) else {
+            continue;
+        };
+        let query = res.uri.split_once('?').map_or("", |(_, q)| q);
+        let sid_opt = query_u32(query, "sid");
+        let is_apple_music = sid_opt == Some(204) || desc.value.starts_with("SA_RINCON52231_");
+        if !is_apple_music {
+            continue;
+        }
+        let sid = sid_opt.unwrap_or(204);
+        let Some(sn) = query_u32(query, "sn") else {
+            continue;
+        };
+        let is_track = res.uri.starts_with("x-sonos-http:")
+            && (res.uri.to_ascii_lowercase().contains("song%3a")
+                || res.uri.to_ascii_lowercase().contains("librarytrack%3a"));
+        if is_track {
+            let flags = query_u32(query, "flags").unwrap_or(8224);
+            let prefix =
+                apple_music_track_prefix(&item.id).unwrap_or_else(|| "10032020".to_string());
+            push_unique_am_params(
+                &mut track_templates,
+                AppleMusicRenderParams {
+                    sid,
+                    flags,
+                    sn,
+                    cdudn: desc.value,
+                    item_id_prefix: prefix,
+                },
+            );
+        } else {
+            push_unique_am_params(
+                &mut fallback_templates,
+                AppleMusicRenderParams {
+                    sid,
+                    flags: 8224,
+                    sn,
+                    cdudn: desc.value,
+                    item_id_prefix: "10032020".to_string(),
+                },
+            );
+        }
+    }
+    for template in fallback_templates {
+        push_unique_am_params(&mut track_templates, template);
+    }
+    track_templates
+}
+
+/// Extract Apple Music render parameters from currently playing URI and DIDL metadata.
+#[must_use]
+pub fn apple_music_params_from_metadata(
+    uri: &str,
+    metadata: &str,
+) -> Option<AppleMusicRenderParams> {
+    let query = uri.split_once('?').map_or("", |(_, q)| q);
+    let items = parse_didl(metadata).ok()?;
+    let item = items.into_iter().next()?;
+    let desc = item
+        .desc
+        .filter(|d| d.id == "cdudn" && !d.value.is_empty())?;
+    let sid_opt = query_u32(query, "sid");
+    if sid_opt != Some(204) && !desc.value.starts_with("SA_RINCON52231_") {
+        return None;
+    }
+    let sid = sid_opt.unwrap_or(204);
+    let sn = query_u32(query, "sn")?;
+    let flags = query_u32(query, "flags").unwrap_or(8224);
+    let item_id_prefix =
+        apple_music_track_prefix(&item.id).unwrap_or_else(|| "10032020".to_string());
+    Some(AppleMusicRenderParams {
+        sid,
+        flags,
+        sn,
+        cdudn: desc.value,
+        item_id_prefix,
+    })
+}
+
+/// Pick the container prefix (`1004206c` for album, `1006206c` for playlist) observed
+/// in this household's Apple Music favorites, avoiding `00040000` when a `1004...`
+/// container prefix is also present.
+#[must_use]
+pub fn apple_music_container_prefix(kind: AppleMusicKind, favorites: &[DidlObject]) -> String {
+    let (marker, default_prefix) = match kind {
+        AppleMusicKind::Album => ("album%3a", "1004206c"),
+        AppleMusicKind::Playlist => ("playlist%3a", "1006206c"),
+        _ => return String::new(),
+    };
+    let mut best: Option<String> = None;
+    for fav in favorites {
+        let Ok(Some(item)) = fav.res_md_object() else {
+            continue;
+        };
+        let is_am = fav.res.as_ref().is_some_and(|r| r.uri.contains("sid=204"))
+            || item
+                .desc
+                .as_ref()
+                .is_some_and(|d| d.value.starts_with("SA_RINCON52231_"));
+        if !is_am {
+            continue;
+        }
+        let lower = item.id.to_ascii_lowercase();
+        let Some(pos) = lower.find(marker) else {
+            continue;
+        };
+        let prefix = item.id[..pos].to_string();
+        if prefix.is_empty() {
+            continue;
+        }
+        if prefix == default_prefix {
+            return prefix;
+        }
+        if prefix != "00040000" && best.is_none() {
+            best = Some(prefix);
+        }
+    }
+    best.unwrap_or_else(|| default_prefix.to_string())
+}
+
+/// Build renderer-facing `(uri, didl_metadata)` for an Apple Music source.
+#[must_use]
+pub fn apple_music_render(
+    kind: AppleMusicKind,
+    id: &str,
+    title: &str,
+    params: &AppleMusicRenderParams,
+    container_prefix: Option<&str>,
+) -> (String, String) {
+    let (uri, item_id, class) = match kind {
+        AppleMusicKind::Track => (
+            format!(
+                "x-sonos-http:song%3a{id}?sid={}&flags={}&sn={}",
+                params.sid, params.flags, params.sn
+            ),
+            format!("{}song%3a{id}", params.item_id_prefix),
+            "object.item.audioItem.musicTrack",
+        ),
+        AppleMusicKind::LibraryTrack => (
+            format!(
+                "x-sonos-http:librarytrack%3a{id}.mp4?sid={}&flags={}&sn={}",
+                params.sid, params.flags, params.sn
+            ),
+            format!("{}librarytrack%3a{id}", params.item_id_prefix),
+            "object.item.audioItem.musicTrack",
+        ),
+        AppleMusicKind::Album => {
+            let prefix = container_prefix
+                .filter(|p| !p.is_empty())
+                .unwrap_or("1004206c");
+            (
+                format!(
+                    "x-rincon-cpcontainer:{prefix}album%3a{id}?sid={}&flags=8300&sn={}",
+                    params.sid, params.sn
+                ),
+                format!("{prefix}album%3a{id}"),
+                "object.container.album.musicAlbum",
+            )
+        }
+        AppleMusicKind::Playlist => {
+            let prefix = container_prefix
+                .filter(|p| !p.is_empty())
+                .unwrap_or("1006206c");
+            (
+                format!(
+                    "x-rincon-cpcontainer:{prefix}playlist%3a{id}?sid={}&flags=8300&sn={}",
+                    params.sid, params.sn
+                ),
+                format!("{prefix}playlist%3a{id}"),
+                "object.container.playlistContainer",
+            )
+        }
+        AppleMusicKind::Station => (
+            format!(
+                "x-sonosapi-radio:radio%3a{id}?sid={}&flags=8300&sn={}",
+                params.sid, params.sn
+            ),
+            format!("100c206cradio%3a{id}"),
+            "object.item.audioItem.audioBroadcast",
+        ),
+    };
+    let didl = format!(
+        "<DIDL-Lite xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
+         xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\" \
+         xmlns:r=\"urn:schemas-rinconnetworks-com:metadata-1-0/\" \
+         xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\">\
+         <item id=\"{item_id}\" parentID=\"-1\" restricted=\"true\">\
+         <dc:title>{title}</dc:title>\
+         <upnp:class>{class}</upnp:class>\
+         <desc id=\"cdudn\" nameSpace=\"urn:schemas-rinconnetworks-com:metadata-1-0/\">{cdudn}</desc>\
+         </item></DIDL-Lite>",
+        item_id = xml_escape(&item_id),
+        title = xml_escape(title),
+        cdudn = xml_escape(&params.cdudn),
+    );
+    (uri, didl)
+}
+
+fn strip_sonos_media_suffix(id: &str) -> &str {
+    id.strip_suffix(".mp4")
+        .or_else(|| id.strip_suffix(".unknown"))
+        .unwrap_or(id)
+}
+
+/// Recover canonical `applemusic:<kind>:<id>` from a Sonos renderer URI.
+#[must_use]
+pub fn apple_music_uri_from_renderer_uri(uri: &str) -> Option<String> {
+    let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
+    let sid = query_u32(query, "sid");
+    if let Some(rest) = path.strip_prefix("x-sonos-http:") {
+        let lower = rest.to_ascii_lowercase();
+        if let Some(pos) = lower.find("song%3a") {
+            let id = strip_sonos_media_suffix(&rest[pos + "song%3a".len()..]);
+            return AppleMusicKind::parse(&format!("applemusic:track:{id}"))
+                .map(|(_, clean)| format!("applemusic:track:{clean}"));
+        }
+        if let Some(pos) = lower.find("librarytrack%3a") {
+            let id = strip_sonos_media_suffix(&rest[pos + "librarytrack%3a".len()..]);
+            return AppleMusicKind::parse(&format!("applemusic:librarytrack:{id}"))
+                .map(|(_, clean)| format!("applemusic:librarytrack:{clean}"));
+        }
+    }
+    if sid == Some(204)
+        && let Some(rest) = path.strip_prefix("x-rincon-cpcontainer:")
+    {
+        let lower = rest.to_ascii_lowercase();
+        if let Some(pos) = lower.find("album%3a") {
+            let id = &rest[pos + "album%3a".len()..];
+            return AppleMusicKind::parse(&format!("applemusic:album:{id}"))
+                .map(|(_, clean)| format!("applemusic:album:{clean}"));
+        }
+        if let Some(pos) = lower.find("playlist%3a") {
+            let id = &rest[pos + "playlist%3a".len()..];
+            return AppleMusicKind::parse(&format!("applemusic:playlist:{id}"))
+                .map(|(_, clean)| format!("applemusic:playlist:{clean}"));
+        }
+    }
+    if sid == Some(204)
+        && let Some(rest) = path.strip_prefix("x-sonosapi-radio:")
+    {
+        let lower = rest.to_ascii_lowercase();
+        if let Some(pos) = lower.find("radio%3a") {
+            let id = &rest[pos + "radio%3a".len()..];
+            return AppleMusicKind::parse(&format!("applemusic:station:{id}"))
+                .map(|(_, clean)| format!("applemusic:station:{clean}"));
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1286,5 +1640,142 @@ mod tests {
             })
             .collect();
         assert_eq!(learn_spotify_params(&radio_only), None);
+    }
+
+    #[test]
+    fn apple_music_parse_templates_render_and_round_trip() {
+        assert_eq!(
+            AppleMusicKind::parse("applemusic:track:1440857781"),
+            Some((AppleMusicKind::Track, "1440857781"))
+        );
+        assert_eq!(
+            AppleMusicKind::parse("AppleMusic:librarytrack:i.FixtureTrack01"),
+            Some((AppleMusicKind::LibraryTrack, "i.FixtureTrack01"))
+        );
+        assert_eq!(
+            AppleMusicKind::parse("applemusic:playlist:pl.u-Fixture01"),
+            Some((AppleMusicKind::Playlist, "pl.u-Fixture01"))
+        );
+        assert_eq!(
+            AppleMusicKind::parse("applemusic:station:ra.522119780"),
+            Some((AppleMusicKind::Station, "ra.522119780"))
+        );
+        assert_eq!(AppleMusicKind::parse("applemusic:track:"), None);
+        assert_eq!(AppleMusicKind::parse("applemusic:track:bad/id"), None);
+
+        let fav_track_md = "<DIDL-Lite xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\" xmlns:r=\"urn:schemas-rinconnetworks-com:metadata-1-0/\" xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\"><item id=\"10032028song%3a1440857781\" parentID=\"-1\" restricted=\"true\"><dc:title>Sample Track</dc:title><upnp:class>object.item.audioItem.musicTrack</upnp:class><desc id=\"cdudn\" nameSpace=\"urn:schemas-rinconnetworks-com:metadata-1-0/\">SA_RINCON52231_X_#Svc52231-0-Token</desc></item></DIDL-Lite>";
+        let fav_album_md = "<DIDL-Lite xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\" xmlns:r=\"urn:schemas-rinconnetworks-com:metadata-1-0/\" xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\"><item id=\"1004206calbum%3a99887766\" parentID=\"-1\" restricted=\"true\"><dc:title>Sample Album</dc:title><upnp:class>object.container.album.musicAlbum</upnp:class><desc id=\"cdudn\" nameSpace=\"urn:schemas-rinconnetworks-com:metadata-1-0/\">SA_RINCON52231_X_#Svc52231-0-Token</desc></item></DIDL-Lite>";
+        let favs = vec![
+            DidlObject {
+                kind: DidlKind::Item,
+                id: "FV:2/1".into(),
+                parent_id: "FV:2".into(),
+                restricted: true,
+                title: "Sample Album".into(),
+                class: "object.itemobject.item.sonos-favorite".into(),
+                creator: None,
+                album: None,
+                album_art_uri: None,
+                res: Some(DidlRes {
+                    uri: "x-rincon-cpcontainer:00040000album%3a99887766?sid=204&flags=4&sn=7"
+                        .into(),
+                    protocol_info: None,
+                    duration: None,
+                }),
+                desc: None,
+                favorite_type: None,
+                favorite_description: None,
+                ordinal: None,
+                res_md: Some(fav_album_md.into()),
+            },
+            DidlObject {
+                kind: DidlKind::Item,
+                id: "FV:2/2".into(),
+                parent_id: "FV:2".into(),
+                restricted: true,
+                title: "Sample Track".into(),
+                class: "object.itemobject.item.sonos-favorite".into(),
+                creator: None,
+                album: None,
+                album_art_uri: None,
+                res: Some(DidlRes {
+                    uri: "x-sonos-http:song%3a1440857781?sid=204&flags=8232&sn=7".into(),
+                    protocol_info: None,
+                    duration: None,
+                }),
+                desc: None,
+                favorite_type: None,
+                favorite_description: None,
+                ordinal: None,
+                res_md: Some(fav_track_md.into()),
+            },
+        ];
+
+        let templates = apple_music_templates(&favs);
+        assert_eq!(templates.len(), 2);
+        assert_eq!(templates[0].flags, 8232);
+        assert_eq!(templates[0].item_id_prefix, "10032028");
+        assert_eq!(templates[0].sn, 7);
+
+        let album_prefix = apple_music_container_prefix(AppleMusicKind::Album, &favs);
+        assert_eq!(album_prefix, "1004206c");
+
+        let (track_uri, track_didl) = apple_music_render(
+            AppleMusicKind::Track,
+            "1440857781",
+            "Aria & Variations",
+            &templates[0],
+            None,
+        );
+        assert_eq!(
+            track_uri,
+            "x-sonos-http:song%3a1440857781?sid=204&flags=8232&sn=7"
+        );
+        assert_eq!(
+            apple_music_uri_from_renderer_uri(&track_uri).as_deref(),
+            Some("applemusic:track:1440857781")
+        );
+        let parsed = parse_didl(&track_didl).unwrap().pop().unwrap();
+        assert_eq!(parsed.id, "10032028song%3a1440857781");
+        assert_eq!(
+            parsed.desc.unwrap().value,
+            "SA_RINCON52231_X_#Svc52231-0-Token"
+        );
+
+        let (lib_uri, _) = apple_music_render(
+            AppleMusicKind::LibraryTrack,
+            "i.FixtureTrack01",
+            "Local Track",
+            &templates[0],
+            None,
+        );
+        assert_eq!(
+            apple_music_uri_from_renderer_uri(&lib_uri).as_deref(),
+            Some("applemusic:librarytrack:i.FixtureTrack01")
+        );
+
+        let (album_uri, _) = apple_music_render(
+            AppleMusicKind::Album,
+            "99887766",
+            "Album",
+            &templates[0],
+            Some(&album_prefix),
+        );
+        assert_eq!(
+            apple_music_uri_from_renderer_uri(&album_uri).as_deref(),
+            Some("applemusic:album:99887766")
+        );
+
+        let (station_uri, _) = apple_music_render(
+            AppleMusicKind::Station,
+            "ra.522119780",
+            "Radio",
+            &templates[0],
+            None,
+        );
+        assert_eq!(
+            apple_music_uri_from_renderer_uri(&station_uri).as_deref(),
+            Some("applemusic:station:ra.522119780")
+        );
     }
 }

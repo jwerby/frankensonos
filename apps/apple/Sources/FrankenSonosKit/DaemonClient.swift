@@ -881,4 +881,14 @@ extension DaemonClient {
         guard !report.done.isEmpty else { throw ClientError.unreadable }
         return CommandReceipt(title: report.done, detail: report.detail)
     }
+
+    /// Direct playback start for resolved catalog items (Apple Music, URLs).
+    public func playSource(_ uri: String, title: String?, in zone: Zone) async throws -> CommandReceipt {
+        try await perform(.playSource(uri, title: title), in: zone)
+    }
+
+    /// Direct queue add for resolved catalog items (Apple Music, URLs).
+    public func queueAdd(_ uri: String, title: String?, next: Bool, in zone: Zone) async throws -> CommandReceipt {
+        try await perform(.queueAdd(uri, next: next, title: title), in: zone)
+    }
 }

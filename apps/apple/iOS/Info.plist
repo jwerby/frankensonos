@@ -18,6 +18,8 @@
     </array>
     <key>NSLocalNetworkUsageDescription</key>
     <string>Connect to the FrankenSonos daemon you choose to show your rooms and control your music.</string>
+    <key>NSAppleMusicUsageDescription</key>
+    <string>Search Apple Music and browse your Apple Music library to play music on your Sonos speakers.</string>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsLocalNetworking</key><true/>

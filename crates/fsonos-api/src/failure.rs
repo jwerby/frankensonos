@@ -572,7 +572,9 @@ impl From<CoreError> for Failure {
             // Store errors can carry a DB path or engine internals; keep them
             // out of the client response. The caller logs the full error.
             CoreError::Store(_) => Self::new(ErrorCode::Internal, "internal error"),
-            CoreError::NoSpotifyFavorite => Self::new(ErrorCode::RenderParamsMissing, detail),
+            CoreError::NoSpotifyFavorite | CoreError::NoAppleMusicFavorite => {
+                Self::new(ErrorCode::RenderParamsMissing, detail)
+            }
             CoreError::RenderParamsStale => Self::new(ErrorCode::RenderParamsStale, detail),
             CoreError::Uncertain(_) => Self::new(ErrorCode::OutcomeUncertain, detail),
             CoreError::TargetChanged(_) => Self::new(ErrorCode::NotCoordinator, detail).with_hint(

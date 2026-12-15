@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
+mod apple_music;
 mod grouping_state;
 mod loading;
 mod native_tracks;
@@ -39,6 +40,7 @@ mod transport_state;
 
 pub use crate::queue_source::QueueReplacement;
 pub use crate::queue_source::destination::Destination as SourceDestination;
+pub use apple_music::{enqueue_apple_music, play_apple_music};
 pub use loading::{
     load_queue_from, load_queue_from_in_order, load_spotify_container,
     load_spotify_container_with_receipt, load_spotify_track, load_uri, pause_confirmed,

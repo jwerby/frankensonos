@@ -9,7 +9,10 @@ use crate::CoreError;
 use crate::topology::read_at;
 use fsonos_proto::content::{BrowseFlag, MAX_BROWSE_OBJECTS, QUEUE, browse};
 use fsonos_proto::control::{self as soap, Enqueued};
-use fsonos_proto::didl::{SpotifyBare, SpotifyContainer, spotify_uri_from_renderer_uri};
+use fsonos_proto::didl::{
+    AppleMusicKind, SpotifyBare, SpotifyContainer, apple_music_uri_from_renderer_uri,
+    spotify_uri_from_renderer_uri,
+};
 use fsonos_proto::{ProtoError, Transport};
 use fsonos_types::PlayerId;
 use std::net::IpAddr;
@@ -45,8 +48,10 @@ fn leads<T: Transport + ?Sized>(
 }
 
 fn same_track(left: &str, right: &str) -> bool {
-    let left_source = spotify_uri_from_renderer_uri(left);
-    let right_source = spotify_uri_from_renderer_uri(right);
+    let canonical =
+        |s: &str| spotify_uri_from_renderer_uri(s).or_else(|| apple_music_uri_from_renderer_uri(s));
+    let left_source = canonical(left);
+    let right_source = canonical(right);
     left_source.as_deref().unwrap_or(left) == right_source.as_deref().unwrap_or(right)
 }
 
@@ -187,18 +192,25 @@ pub(super) fn enqueue<T: Transport + ?Sized>(
             .source_uri
             .strip_prefix("spotify:episode:")
             .is_some_and(|id| !id.is_empty())
-    {
+        || matches!(
+            AppleMusicKind::parse(request.source_uri),
+            Some((AppleMusicKind::Track | AppleMusicKind::LibraryTrack, _))
+        ) {
         Some(request.source_uri)
     } else if SpotifyContainer::of(request.source_uri).is_some()
         || matches!(
             SpotifyBare::of(request.source_uri),
             Some(SpotifyBare::Artist | SpotifyBare::Show)
         )
+        || matches!(
+            AppleMusicKind::parse(request.source_uri),
+            Some((AppleMusicKind::Album | AppleMusicKind::Playlist, _))
+        )
     {
         None
     } else {
         return Err(invalid(
-            "enqueue requires a Spotify track, album, playlist, artist, episode or show",
+            "enqueue requires a Spotify or Apple Music track, album, playlist, artist, episode or show",
         ));
     };
     if let Some(destination) = destination {
