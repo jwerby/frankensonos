@@ -1,6 +1,9 @@
 #if os(macOS) || os(iOS)
 import SwiftUI
 import FrankenSonosKit
+#if os(iOS)
+import UIKit
+#endif
 
 @MainActor struct RemoteScreen: View {
     @ObservedObject var bridge: RemoteBridge
@@ -154,6 +157,7 @@ import FrankenSonosKit
                                     .frame(maxWidth: .infinity, minHeight: 32)
                             }
                         }.buttonStyle(.bordered)
+                        moreControls(zone)
                     } else { noRoom }
                 case .music:
                     panelPicker("Music", selection: $musicPanel, choices: [.library, .favorites, .sonosPlaylists, .queue, .lineIn])
@@ -201,6 +205,7 @@ import FrankenSonosKit
             .padding(20).frame(maxWidth: 920, alignment: .leading)
             .frame(maxWidth: .infinity)
         }
+        .refreshable { model.refresh() }
         .background(RemoteStyle.background)
         .navigationTitle(tab.title)
         #if os(iOS)
@@ -251,33 +256,7 @@ import FrankenSonosKit
 
     private var roomContext: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Button { showConnection = true } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "house.fill")
-                    Text(bridge.houseName)
-                    if !bridge.isPrimaryHouse {
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.caption2)
-                    }
-                }
-                .font(bridge.isPrimaryHouse ? .caption.weight(.semibold) : .caption.weight(.bold))
-                .foregroundStyle(bridge.isPrimaryHouse ? AnyShapeStyle(.secondary) : AnyShapeStyle(.orange))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(
-                    bridge.isPrimaryHouse ? Color.secondary.opacity(0.14) : Color.orange.opacity(0.18),
-                    in: Capsule()
-                )
-                .overlay {
-                    if !bridge.isPrimaryHouse {
-                        Capsule().strokeBorder(Color.orange.opacity(0.45), lineWidth: 1)
-                    }
-                }
-            }
-            .buttonStyle(.plain)
-            .disabled(!canSwitchHouse)
-            .accessibilityLabel("Active house: \(bridge.houseName)")
-            .accessibilityHint("Switch or manage saved houses.")
+            houseBadge
 
             Button { showRooms = true } label: {
                 HStack(spacing: 12) {
@@ -301,6 +280,52 @@ import FrankenSonosKit
             }
             .buttonStyle(.plain).disabled(!canSwitchHouse)
             .accessibilityHint("Choose a room or group to control.")
+        }
+    }
+
+    @ViewBuilder private var houseBadge: some View {
+        let label = HStack(spacing: 6) {
+            Image(systemName: "house.fill")
+            Text(bridge.houseName)
+            if !bridge.isPrimaryHouse {
+                Image(systemName: "chevron.up.chevron.down")
+            }
+        }
+        .font(bridge.isPrimaryHouse ? .caption.weight(.semibold) : .caption.bold())
+        .foregroundStyle(bridge.isPrimaryHouse ? AnyShapeStyle(.secondary) : AnyShapeStyle(.orange))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+
+        if #available(iOS 26, macOS 26, *) {
+            Button { showConnection = true } label: {
+                label.glassEffect(
+                    bridge.isPrimaryHouse ? .regular.interactive() : .regular.tint(.orange).interactive(),
+                    in: .capsule
+                )
+            }
+            .buttonStyle(.plain)
+            .frame(minHeight: 44, alignment: .leading)
+            .disabled(!canSwitchHouse)
+            .accessibilityLabel("Active house: \(bridge.houseName)")
+            .accessibilityHint("Switch or manage saved houses.")
+        } else {
+            Button { showConnection = true } label: {
+                label
+                    .background(
+                        bridge.isPrimaryHouse ? Color.secondary.opacity(0.14) : Color.orange.opacity(0.18),
+                        in: Capsule()
+                    )
+                    .overlay {
+                        if !bridge.isPrimaryHouse {
+                            Capsule().strokeBorder(Color.orange.opacity(0.45), lineWidth: 1)
+                        }
+                    }
+            }
+            .buttonStyle(.plain)
+            .frame(minHeight: 44, alignment: .leading)
+            .disabled(!canSwitchHouse)
+            .accessibilityLabel("Active house: \(bridge.houseName)")
+            .accessibilityHint("Switch or manage saved houses.")
         }
     }
 
@@ -402,11 +427,11 @@ import FrankenSonosKit
         if let state = model.selectedState {
             ViewThatFits(in: .horizontal) {
                 HStack(alignment: .center, spacing: 28) {
-                    PlayerArtwork(url: model.artworkURL).frame(width: 290, height: 290)
+                    PlayerArtwork(url: model.artworkURL, isPlaying: state.isPlaying).frame(width: 290, height: 290)
                     playerDetails(state, in: zone).frame(minWidth: 280, maxWidth: 420)
                 }
                 VStack(spacing: 24) {
-                    PlayerArtwork(url: model.artworkURL)
+                    PlayerArtwork(url: model.artworkURL, isPlaying: state.isPlaying)
                         .frame(maxWidth: 380)
                         .shadow(color: .black.opacity(0.12), radius: 20, y: 8)
                     playerDetails(state, in: zone)
@@ -422,9 +447,11 @@ import FrankenSonosKit
 
     private func playerDetails(_ state: ZoneState, in zone: Zone) -> some View {
         VStack(alignment: .leading, spacing: 14) {
-            Label(!showsStaleLabels ? state.playbackLabel : "Last known: \(state.playbackLabel)",
-                  systemImage: state.hasPlaybackError ? "exclamationmark.triangle" : state.isPlaying ? "waveform" : "music.note")
-                .font(.caption.weight(.semibold)).foregroundStyle(state.hasPlaybackError ? Color.orange : Color.secondary)
+            if state.hasPlaybackError || showsStaleLabels {
+                Label(!showsStaleLabels ? state.playbackLabel : "Last known: \(state.playbackLabel)",
+                      systemImage: state.hasPlaybackError ? "exclamationmark.triangle" : "clock.arrow.circlepath")
+                    .font(.caption.weight(.semibold)).foregroundStyle(state.hasPlaybackError ? Color.orange : Color.secondary)
+            }
             if state.hasPlaybackError {
                 Text("The speaker reported a playback error. Inspect the source or choose what to play next.")
                     .font(.callout).foregroundStyle(.secondary)
@@ -447,23 +474,13 @@ import FrankenSonosKit
                 }
             }
             if state.track != nil, let timeline = model.selectedTimeline {
-                PlayerTimeline(timeline: timeline, enabled: model.canPrepare) { model.prepare(.seek($0), in: zone) }
-                    .id(PlaybackIdentity(room: zone.id, uri: state.track?.uri,
-                                         queuePosition: state.track?.queuePosition, duration: state.track?.durationSecs))
+                PlayerTimeline(timeline: timeline, enabled: model.canPrepare) { seconds in
+                    runImmediateAction { _ = try await model.seekImmediately(seconds, in: zone) }
+                }
+                .id(PlaybackIdentity(room: zone.id, uri: state.track?.uri,
+                                     queuePosition: state.track?.queuePosition, duration: state.track?.durationSecs))
             }
             transport(state, in: zone)
-            Button("Select TV audio", systemImage: "tv") { model.prepare(.tvInput, in: zone) }
-                .buttonStyle(.bordered).disabled(!model.canPrepare)
-                .accessibilityHint("Review switching to the TV input on \(zone.coordinatorRoom).")
-            if state.isPlaying && !state.hasPlaybackError && state.track != nil {
-                DisclosureGroup("Fade out and pause") {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Stepper("\(pauseFadeSeconds) seconds", value: $pauseFadeSeconds, in: 1...60)
-                        Button("Review gentle pause") { model.prepare(.fadePause(seconds: pauseFadeSeconds), in: zone) }
-                            .buttonStyle(.bordered)
-                    }.padding(.top, 8)
-                }.disabled(!model.canPrepare)
-            }
             if state.track == nil {
                 Button("Find something to play") { destination = .music }
                     .buttonStyle(.bordered).frame(maxWidth: .infinity)
@@ -471,47 +488,101 @@ import FrankenSonosKit
         }
     }
 
-    private func transport(_ state: ZoneState, in zone: Zone) -> some View {
-        HStack(spacing: 28) {
-            Spacer(minLength: 0)
-            Button { runImmediateAction { _ = try await model.sendImmediateTransport(.previous, in: zone) } } label: {
-                Image(systemName: "backward.end.fill").font(.title2).frame(width: 48, height: 56)
-            }.accessibilityLabel("Previous track")
-            Button { runImmediateAction { _ = try await model.sendImmediateTransport(.togglePlayPause, in: zone) } } label: {
-                Image(systemName: state.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 28, weight: .semibold))
-                    .foregroundStyle(RemoteStyle.accentInk)
-                    .frame(width: 76, height: 76)
-                    .background(RemoteStyle.accent, in: Circle())
-            }.accessibilityLabel(state.isPlaying ? "Pause" : "Play")
-            Button { runImmediateAction { _ = try await model.sendImmediateTransport(.next, in: zone) } } label: {
-                Image(systemName: "forward.end.fill").font(.title2).frame(width: 48, height: 56)
-            }.accessibilityLabel("Next track")
-            Spacer(minLength: 0)
+    @ViewBuilder private func moreControls(_ zone: Zone) -> some View {
+        let state = model.selectedState
+        DisclosureGroup("More controls") {
+            VStack(alignment: .leading, spacing: 12) {
+                Button("Select TV audio", systemImage: "tv") { model.prepare(.tvInput, in: zone) }
+                    .buttonStyle(.bordered).disabled(!model.canPrepare)
+                    .accessibilityHint("Review switching to the TV input on \(zone.coordinatorRoom).")
+                if let state, state.isPlaying && !state.hasPlaybackError && state.track != nil {
+                    Stepper("Fade out: \(pauseFadeSeconds) seconds", value: $pauseFadeSeconds, in: 1...60)
+                    Button("Fade out and pause") { model.prepare(.fadePause(seconds: pauseFadeSeconds), in: zone) }
+                        .buttonStyle(.bordered)
+                        .disabled(!model.canPrepare)
+                }
+            }
+            .padding(.top, 8)
         }
-        .buttonStyle(.plain).disabled(!model.canPrepare).opacity(model.canPrepare ? 1 : 0.45)
-        .padding(.vertical, 8)
+        .font(.subheadline.weight(.medium))
+        .remoteCard()
+    }
+
+    @ViewBuilder private func transport(_ state: ZoneState, in zone: Zone) -> some View {
+        if #available(iOS 26, macOS 26, *) {
+            GlassEffectContainer(spacing: 24) {
+                HStack(spacing: 24) {
+                    Spacer(minLength: 0)
+                    Button { triggerTransport(.previous, in: zone) } label: {
+                        Image(systemName: "backward.end.fill").font(.title2).frame(width: 48, height: 48)
+                    }
+                    .buttonStyle(.glass)
+                    .accessibilityLabel("Previous track")
+
+                    Button { triggerTransport(.togglePlayPause, in: zone) } label: {
+                        Image(systemName: state.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.system(size: 28, weight: .semibold))
+                            .foregroundStyle(RemoteStyle.accentInk)
+                            .frame(width: 72, height: 72)
+                    }
+                    .buttonStyle(.glassProminent)
+                    .tint(RemoteStyle.accent)
+                    .accessibilityLabel(state.isPlaying ? "Pause" : "Play")
+
+                    Button { triggerTransport(.next, in: zone) } label: {
+                        Image(systemName: "forward.end.fill").font(.title2).frame(width: 48, height: 48)
+                    }
+                    .buttonStyle(.glass)
+                    .accessibilityLabel("Next track")
+                    Spacer(minLength: 0)
+                }
+            }
+            .disabled(!model.canPrepare).opacity(model.canPrepare ? 1 : 0.45)
+            .padding(.vertical, 8)
+        } else {
+            HStack(spacing: 28) {
+                Spacer(minLength: 0)
+                Button { triggerTransport(.previous, in: zone) } label: {
+                    Image(systemName: "backward.end.fill").font(.title2).frame(width: 48, height: 56)
+                }.accessibilityLabel("Previous track")
+                Button { triggerTransport(.togglePlayPause, in: zone) } label: {
+                    Image(systemName: state.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.system(size: 28, weight: .semibold))
+                        .foregroundStyle(RemoteStyle.accentInk)
+                        .frame(width: 76, height: 76)
+                        .background(RemoteStyle.accent, in: Circle())
+                }.accessibilityLabel(state.isPlaying ? "Pause" : "Play")
+                Button { triggerTransport(.next, in: zone) } label: {
+                    Image(systemName: "forward.end.fill").font(.title2).frame(width: 48, height: 56)
+                }.accessibilityLabel("Next track")
+                Spacer(minLength: 0)
+            }
+            .buttonStyle(.plain).disabled(!model.canPrepare).opacity(model.canPrepare ? 1 : 0.45)
+            .padding(.vertical, 8)
+        }
+    }
+
+    private func triggerTransport(_ action: ImmediateTransportAction, in zone: Zone) {
+        #if os(iOS)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        #endif
+        runImmediateAction { _ = try await model.sendImmediateTransport(action, in: zone) }
     }
 
     private func levels(_ zone: Zone) -> some View {
         VStack(alignment: .leading, spacing: 16) {
             if zone.members.count > 1 {
                 if let volume = model.selectedState?.groupVolume {
-                    RoomLevelControl(title: "Group volume", level: volume, enabled: model.canPrepare) { level in
+                    RoomLevelControl(
+                        title: "Group volume",
+                        level: volume,
+                        enabled: model.canPrepare,
+                        stepAction: { delta in
+                            runImmediateAction { _ = try await model.adjustVolumeImmediately(delta: delta, in: zone, group: true) }
+                        }
+                    ) { level in
                         runImmediateAction { _ = try await model.setVolumeImmediately(level, in: zone, room: nil, group: true) }
                     }.id("group-" + zone.id.address)
-                    HStack {
-                        Button("Lower by 5") {
-                            runImmediateAction { _ = try await model.adjustVolumeImmediately(delta: -5, in: zone, group: true) }
-                        }
-                            .disabled(!model.canPrepare || volume == 0)
-                            .accessibilityLabel("Lower group volume by five points")
-                        Button("Raise by 5") {
-                            runImmediateAction { _ = try await model.adjustVolumeImmediately(delta: 5, in: zone, group: true) }
-                        }
-                            .disabled(!model.canPrepare || volume == 100)
-                            .accessibilityLabel("Raise group volume by five points")
-                    }.buttonStyle(.bordered)
                 }
                 DisclosureGroup("Room levels · \(zone.members.count) rooms") {
                     memberLevels(zone).padding(.top, 16)
@@ -530,10 +601,17 @@ import FrankenSonosKit
                             Text("Last known room level").font(.caption).foregroundStyle(.secondary)
                         }
                         if let volume = state.volume {
-                            RoomLevelControl(title: zone.members.count == 1 ? "Volume" : room,
-                                             level: volume, enabled: model.canPrepare, fade: { level, seconds in
-                                model.prepare(.fadeVolume(level, room: room, seconds: seconds), in: zone)
-                            }) { level in
+                            RoomLevelControl(
+                                title: zone.members.count == 1 ? "Volume" : room,
+                                level: volume,
+                                enabled: model.canPrepare,
+                                stepAction: { delta in
+                                    runImmediateAction { _ = try await model.adjustVolumeImmediately(delta: delta, in: zone, room: room, group: false) }
+                                },
+                                fade: { level, seconds in
+                                    model.prepare(.fadeVolume(level, room: room, seconds: seconds), in: zone)
+                                }
+                            ) { level in
                                 runImmediateAction { _ = try await model.setVolumeImmediately(level, in: zone, room: room, group: false) }
                             }.id(id)
                         } else { Text("\(room) volume is unavailable").font(.callout).foregroundStyle(.secondary) }
@@ -589,8 +667,8 @@ import FrankenSonosKit
             .buttonStyle(.bordered).disabled(!model.canPrepare || destinations(zone).isEmpty)
     }
 
-    private var miniPlayer: some View {
-        HStack(spacing: 12) {
+    @ViewBuilder private var miniPlayer: some View {
+        let content = HStack(spacing: 12) {
             Button { destination = .listen } label: {
                 HStack(spacing: 12) {
                     PlayerArtwork(url: model.artworkURL, cornerRadius: 10).frame(width: 46, height: 46)
@@ -608,7 +686,7 @@ import FrankenSonosKit
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityHint("Open Now Playing.")
             if let zone = model.selectedZone, let state = model.selectedState {
-                Button { runImmediateAction { _ = try await model.sendImmediateTransport(.togglePlayPause, in: zone) } } label: {
+                Button { triggerTransport(.togglePlayPause, in: zone) } label: {
                     Image(systemName: state.isPlaying ? "pause.fill" : "play.fill")
                         .font(.title3).frame(width: 44, height: 44)
                 }.buttonStyle(.plain).disabled(!model.canPrepare)
@@ -616,9 +694,17 @@ import FrankenSonosKit
             }
         }
         .padding(.horizontal, 16).padding(.vertical, 10)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
-        .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
-        .padding(.horizontal, 12).padding(.bottom, 6)
+
+        if #available(iOS 26, macOS 26, *) {
+            content
+                .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 22))
+                .padding(.horizontal, 12).padding(.bottom, 6)
+        } else {
+            content
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
+                .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
+                .padding(.horizontal, 12).padding(.bottom, 6)
+        }
     }
 
     private var connectionDetails: some View {
@@ -661,7 +747,7 @@ import FrankenSonosKit
                                                 Text(house.name).foregroundStyle(.primary)
                                                 if house.isPrimary {
                                                     Text("Primary")
-                                                        .font(.caption2.weight(.semibold))
+                                                        .font(.caption.weight(.semibold))
                                                         .padding(.horizontal, 6).padding(.vertical, 2)
                                                         .background(.secondary.opacity(0.16), in: Capsule())
                                                         .foregroundStyle(.secondary)

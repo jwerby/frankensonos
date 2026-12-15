@@ -143,8 +143,8 @@ public struct RemoteResult: Identifiable, Sendable {
     public func artworkURL(for zone: Zone) -> URL? {
         client.artworkURL(in: zone, track: house?.snapshot?.states[zone.id]?.track)
     }
-    public func adjustVolumeImmediately(delta: Int, in zone: Zone, group: Bool) async throws -> CommandReceipt {
-        try await client.adjustVolume(delta: delta, in: zone, group: group)
+    public func adjustVolumeImmediately(delta: Int, in zone: Zone, room: String? = nil, group: Bool) async throws -> CommandReceipt {
+        try await client.adjustVolume(delta: delta, in: zone, room: room, group: group)
     }
     public func sendImmediateTransport(_ action: ImmediateTransportAction, in zone: Zone) async throws -> CommandReceipt {
         let isPlaying = house?.snapshot?.states[zone.id]?.isPlaying ?? false
@@ -161,6 +161,15 @@ public struct RemoteResult: Identifiable, Sendable {
     }
     public func queueAddImmediately(_ uri: String, title: String?, next: Bool, in zone: Zone) async throws -> CommandReceipt {
         try await client.queueAdd(uri, title: title, next: next, in: zone)
+    }
+    public func seekImmediately(_ seconds: UInt32, in zone: Zone) async throws -> CommandReceipt {
+        try await client.seek(seconds, in: zone)
+    }
+    public func joinRoomImmediately(_ room: String, from source: Zone, to target: Zone) async throws -> CommandReceipt {
+        try await client.joinRoom(room, from: source, to: target)
+    }
+    public func ungroupRoomImmediately(_ room: String, in zone: Zone) async throws -> CommandReceipt {
+        try await client.ungroupRoom(room, in: zone)
     }
     public var canPrepare: Bool { canSchedule && selectedZone != nil }
     public var canSchedule: Bool { active && !stopped && !preferences.isEngaged && !playlistManagement.isEngaged && !favoriteManagement.isEngaged && !announcements.isEngaged && actionPhase == .idle && review == nil && scheduleReview == nil && undoReview == nil && sceneMutationReview == nil }

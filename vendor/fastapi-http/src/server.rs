@@ -2102,7 +2102,7 @@ impl TcpServer {
     ) -> Result<(), ServerError> {
         let runtime_handle = Runtime::current_handle()
             .expect("serve_app_concurrent must be called inside an asupersync runtime");
-        let accept_poll_interval = Duration::from_millis(50);
+        let accept_poll_interval = Duration::from_millis(200);
 
         loop {
             self.cleanup_completed_handles(cx).await;
@@ -2307,7 +2307,7 @@ impl TcpServer {
     {
         let runtime_handle = Runtime::current_handle()
             .expect("serve_concurrent must be called inside an asupersync runtime");
-        let accept_poll_interval = Duration::from_millis(50);
+        let accept_poll_interval = Duration::from_millis(200);
 
         loop {
             self.cleanup_completed_handles(cx).await;

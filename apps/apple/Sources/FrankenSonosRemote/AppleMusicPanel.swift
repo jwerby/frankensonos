@@ -341,13 +341,8 @@ import MusicKit
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 12) {
                 if let artworkURL = item.artworkURL {
-                    AsyncImage(url: artworkURL) { phase in
-                        switch phase {
-                        case .success(let image):
-                            image.resizable().scaledToFill()
-                        default:
-                            RoundedRectangle(cornerRadius: 8).fill(RemoteStyle.surface)
-                        }
+                    CachedArtworkImage(url: artworkURL) {
+                        RoundedRectangle(cornerRadius: 8).fill(RemoteStyle.surface)
                     }
                     .frame(width: 48, height: 48)
                     .clipShape(RoundedRectangle(cornerRadius: 8))

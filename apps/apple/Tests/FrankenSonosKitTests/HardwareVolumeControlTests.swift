@@ -2,6 +2,9 @@ import Foundation
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
+#if canImport(Network)
+import Network
+#endif
 import Testing
 @testable import FrankenSonosKit
 
@@ -14,10 +17,12 @@ private actor MockVolumeTransport: DaemonTransport {
 
     var requests: [RecordedRequest] = []
     var failNext = false
+    var zonesReply: [Zone] = []
     private var holdNext = false
     private var held = false
     private var gate: CheckedContinuation<Void, Never>?
 
+    func setZonesReply(_ zones: [Zone]) { zonesReply = zones }
     func holdFirstWrite() { holdNext = true }
     func setFailNext(_ value: Bool) { failNext = value }
     func isHeld() -> Bool { held }
@@ -47,6 +52,11 @@ private actor MockVolumeTransport: DaemonTransport {
         if failNext {
             failNext = false
             throw URLError(.timedOut)
+        }
+        if path == "/zones" {
+            let encoder = JSONEncoder()
+            encoder.keyEncodingStrategy = .convertToSnakeCase
+            return HTTPReply(data: try encoder.encode(zonesReply), status: 200)
         }
         let replyObject: [String: JSONValue] = [
             "done": .string("Updated"),
@@ -289,6 +299,121 @@ struct HardwareVolumeControlTests {
         #expect(requests[3].path == "/resume")
         #expect(requests[3].body["zone"] == .string("Garage@S2"))
     }
+
+    @Test func daemonClientSingleRoomSeekGroupUngroupAndPauseAll() async throws {
+        let transport = MockVolumeTransport()
+        let grouped = makeZone(room: "Living", members: ["Living", "Kitchen"])
+        let single = makeZone(room: "Garage", members: ["Garage"])
+        await transport.setZonesReply([grouped, single])
+
+        let client = DaemonClient(
+            endpoint: try DaemonEndpoint("https://example-a.ts.net"),
+            transport: transport
+        )
+
+        _ = try await client.adjustVolume(delta: 4, in: grouped, room: "Kitchen", group: false)
+        _ = try await client.seek(95, in: grouped)
+        _ = try await client.joinRoom("Garage", from: single, to: grouped)
+        _ = try await client.ungroupRoom("Kitchen", in: grouped)
+        _ = try await client.pauseEverywhere()
+
+        let writes = await transport.requests.filter { $0.method == "POST" }
+        #expect(writes.count == 5)
+
+        #expect(writes[0].path == "/volume")
+        #expect(writes[0].body["zone"] == .string("Kitchen@S2"))
+        #expect(writes[0].body["delta"] == .integer(4))
+        #expect(writes[0].body["group"] == nil)
+
+        #expect(writes[1].path == "/seek")
+        #expect(writes[1].body["zone"] == .string("Living@S2"))
+        #expect(writes[1].body["to_secs"] == .integer(95))
+
+        #expect(writes[2].path == "/group")
+        #expect(writes[2].body["zone"] == .string("Garage@S2"))
+        #expect(writes[2].body["to"] == .string("Living@S2"))
+
+        #expect(writes[3].path == "/ungroup")
+        #expect(writes[3].body["zone"] == .string("Kitchen@S2"))
+
+        #expect(writes[4].path == "/pause")
+        #expect(writes[4].body["zone"] == .string("everywhere"))
+    }
+
+    #if canImport(Network)
+    @Test func urlSessionTransportBuffersChunksAndRejectsOversize() async throws {
+        final class ServerBox: @unchecked Sendable {
+            let lock = NSLock()
+            var responseChunks: [Data] = []
+            func nextChunks() -> [Data] {
+                lock.withLock { responseChunks }
+            }
+            func setChunks(_ chunks: [Data]) {
+                lock.withLock { responseChunks = chunks }
+            }
+        }
+        let box = ServerBox()
+        let params = NWParameters.tcp
+        let listener = try NWListener(using: params, on: .any)
+        let queue = DispatchQueue(label: "test.loopback.http")
+        let port: UInt16 = try await withCheckedThrowingContinuation { cont in
+            listener.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    if let assigned = listener.port?.rawValue {
+                        cont.resume(returning: assigned)
+                    }
+                case .failed(let error):
+                    cont.resume(throwing: error)
+                default:
+                    break
+                }
+            }
+            listener.newConnectionHandler = { conn in
+                conn.start(queue: queue)
+                conn.receive(minimumIncompleteLength: 1, maximumLength: 8_192) { _, _, _, _ in
+                    let chunks = box.nextChunks()
+                    @Sendable func sendNext(_ idx: Int) {
+                        guard idx < chunks.count else {
+                            conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                                conn.cancel()
+                            })
+                            return
+                        }
+                        conn.send(content: chunks[idx], completion: .contentProcessed { _ in
+                            sendNext(idx + 1)
+                        })
+                    }
+                    sendNext(0)
+                }
+            }
+            listener.start(queue: queue)
+        }
+        defer { listener.cancel() }
+
+        let transport = URLSessionTransport()
+        let endpoint = try DaemonEndpoint("http://127.0.0.1:\(port)", allowLocalHTTP: true)
+
+        let bodyA = Data("{\"status\":".utf8)
+        let bodyB = Data("\"ok\"}".utf8)
+        let head = Data("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(bodyA.count + bodyB.count)\r\nConnection: close\r\n\r\n".utf8)
+        box.setChunks([head + bodyA, bodyB])
+
+        var req = URLRequest(url: try endpoint.resource(["health"]))
+        req.httpMethod = "GET"
+        let reply = try await transport.send(req)
+        #expect(reply.status == 200)
+        #expect(String(data: reply.data, encoding: .utf8) == "{\"status\":\"ok\"}")
+
+        let hugeHead = Data("HTTP/1.1 200 OK\r\nContent-Length: \(URLSessionTransport.maxReplyBytes + 128)\r\nConnection: close\r\n\r\n".utf8)
+        box.setChunks([hugeHead])
+        var badReq = URLRequest(url: try endpoint.resource(["zones"]))
+        badReq.httpMethod = "GET"
+        await #expect(throws: Error.self) {
+            _ = try await transport.send(badReq)
+        }
+    }
+    #endif
 
     @Test func detectorHandlesUnparkedBoundariesAndRapidOpposingClicks() {
         var detector = VolumeButtonDetector(anchor: 0.5, initialVolume: 0.0)

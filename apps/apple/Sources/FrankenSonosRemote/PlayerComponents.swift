@@ -46,27 +46,27 @@ extension View {
 @MainActor struct PlayerArtwork: View {
     let url: URL?
     var cornerRadius: CGFloat = 24
+    var isPlaying: Bool = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        AsyncImage(url: url) { phase in
-            if case .success(let image) = phase {
-                image.resizable().scaledToFill()
-            } else {
-                ZStack {
-                    LinearGradient(colors: [Color(red: 0.13, green: 0.18, blue: 0.11),
-                                            Color(red: 0.32, green: 0.40, blue: 0.23)],
-                                   startPoint: .topLeading, endPoint: .bottomTrailing)
-                    GeometryReader { proxy in
-                        Image(systemName: "music.note")
-                            .font(.system(size: proxy.size.width * 0.28, weight: .light))
-                            .foregroundStyle(.white.opacity(0.72))
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
+        CachedArtworkImage(url: url) {
+            ZStack {
+                LinearGradient(colors: [Color(red: 0.13, green: 0.18, blue: 0.11),
+                                        Color(red: 0.32, green: 0.40, blue: 0.23)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+                GeometryReader { proxy in
+                    Image(systemName: "music.note")
+                        .font(.system(size: proxy.size.width * 0.28, weight: .light))
+                        .foregroundStyle(.white.opacity(0.72))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
         }
         .aspectRatio(1, contentMode: .fit)
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
+        .scaleEffect(isPlaying || reduceMotion ? 1.0 : 0.94)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: isPlaying)
         .accessibilityHidden(true)
     }
 }
@@ -76,18 +76,35 @@ extension View {
     let enabled: Bool
     let submit: (UInt32) -> Void
     @State private var draft: Double?
+    @State private var isDragging = false
 
     var body: some View {
         TimelineView(.periodic(from: Date(), by: 1)) { context in
             let position = timeline.position(at: context.date) ?? 0
             let maximum = max(Double(timeline.duration ?? 0) - 1, 1)
+            let canSeek = enabled && timeline.canSeek && (timeline.duration ?? 0) > 1
             VStack(alignment: .leading, spacing: 5) {
-                Slider(value: Binding(get: { min(draft ?? position, maximum) }, set: { draft = $0 }),
-                       in: 0...maximum, step: 1)
-                    .disabled(!enabled || !timeline.canSeek || (timeline.duration ?? 0) <= 1)
-                    .accessibilityLabel("Playback position")
-                    .accessibilityValue(PlaybackTimeline.format(draft ?? position))
-                    .accessibilityHint("Choose a position, then review the seek.")
+                Slider(
+                    value: Binding(
+                        get: { min(draft ?? position, maximum) },
+                        set: { draft = $0 }
+                    ),
+                    in: 0...maximum,
+                    step: 1,
+                    onEditingChanged: { editing in
+                        isDragging = editing
+                        if !editing, let chosen = draft {
+                            draft = nil
+                            if canSeek, let target = timeline.seekPosition(seconds: chosen) {
+                                submit(target)
+                            }
+                        }
+                    }
+                )
+                .disabled(!canSeek)
+                .accessibilityLabel("Playback position")
+                .accessibilityValue(PlaybackTimeline.format(draft ?? position))
+                .accessibilityHint("Scrub to jump to another position.")
                 HStack {
                     Text(draft.map(PlaybackTimeline.format) ?? timeline.elapsedLabel(at: context.date))
                     Spacer()
@@ -97,27 +114,8 @@ extension View {
                         Text("Duration unavailable")
                     }
                 }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                if let draft {
-                    ViewThatFits(in: .horizontal) {
-                        HStack { seekButtons(draft) }
-                        VStack(alignment: .leading) { seekButtons(draft) }
-                    }
-                    .padding(.top, 8)
-                }
             }
         }
-    }
-
-    @ViewBuilder private func seekButtons(_ seconds: Double) -> some View {
-        Button("Seek to \(PlaybackTimeline.format(seconds))") {
-            if let value = timeline.seekPosition(seconds: seconds) {
-                submit(value); draft = nil
-            }
-        }
-        .buttonStyle(.borderedProminent).foregroundStyle(RemoteStyle.accentInk)
-        .disabled(!enabled || !timeline.canSeek)
-        .accessibilityHint("Opens a review before changing playback.")
-        Button("Cancel seek") { draft = nil }.buttonStyle(.bordered)
     }
 }
 
@@ -126,14 +124,22 @@ extension View {
     let level: Int
     let enabled: Bool
     let submit: (Int) -> Void
+    let stepAction: ((Int) -> Void)?
     let fade: ((Int, UInt32) -> Void)?
     @State private var fadeSeconds: UInt32 = 5
     @State private var fadeTarget: Double
     @State private var value: Double
     @State private var isDragging = false
 
-    init(title: String, level: Int, enabled: Bool, fade: ((Int, UInt32) -> Void)? = nil,
-         submit: @escaping (Int) -> Void) {
+    init(
+        title: String,
+        level: Int,
+        enabled: Bool,
+        stepAction: ((Int) -> Void)? = nil,
+        fade: ((Int, UInt32) -> Void)? = nil,
+        submit: @escaping (Int) -> Void
+    ) {
+        self.stepAction = stepAction
         self.fade = fade
         self.title = title; self.level = level; self.enabled = enabled; self.submit = submit
         _value = State(initialValue: Double(level))
@@ -147,8 +153,22 @@ extension View {
                 Spacer()
                 Text("\(Int(value))%").font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
             }
-            HStack(spacing: 12) {
-                Image(systemName: "speaker.fill").foregroundStyle(.secondary).accessibilityHidden(true)
+            HStack(spacing: 8) {
+                if let stepAction {
+                    Button {
+                        triggerStep(-5, action: stepAction)
+                    } label: {
+                        Image(systemName: "speaker.minus.fill")
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .disabled(!enabled || level == 0)
+                    .accessibilityLabel("Lower \(title) volume by five points")
+                } else {
+                    Image(systemName: "speaker.fill").foregroundStyle(.secondary).accessibilityHidden(true)
+                }
                 Slider(value: $value, in: 0...100, step: 1, onEditingChanged: { editing in
                     isDragging = editing
                     if !editing {
@@ -161,7 +181,21 @@ extension View {
                     .disabled(!enabled)
                     .accessibilityLabel("\(title) volume")
                     .accessibilityValue("\(Int(value)) percent")
-                Image(systemName: "speaker.wave.3.fill").foregroundStyle(.secondary).accessibilityHidden(true)
+                if let stepAction {
+                    Button {
+                        triggerStep(5, action: stepAction)
+                    } label: {
+                        Image(systemName: "speaker.plus.fill")
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .disabled(!enabled || level == 100)
+                    .accessibilityLabel("Raise \(title) volume by five points")
+                } else {
+                    Image(systemName: "speaker.wave.3.fill").foregroundStyle(.secondary).accessibilityHidden(true)
+                }
             }
             if let fade {
                 DisclosureGroup("Fade level") {
@@ -188,6 +222,15 @@ extension View {
                 fadeTarget = Double(current)
             }
         }
+    }
+
+    private func triggerStep(_ delta: Int, action: (Int) -> Void) {
+        #if os(iOS)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        #endif
+        let next = min(max(Int(value) + delta, 0), 100)
+        value = Double(next)
+        action(delta)
     }
 }
 

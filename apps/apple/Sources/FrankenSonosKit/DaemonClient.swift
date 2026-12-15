@@ -212,7 +212,113 @@ private final class SSEStreamDelegate: NSObject, URLSessionDataDelegate, @unchec
 }
 #endif
 
-public struct URLSessionTransport: DaemonTransport {
+#if canImport(Darwin)
+private final class BoundedDataDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<HTTPReply, Error>?
+    private var httpResponse: HTTPURLResponse?
+    private var data = Data()
+    private var failure: Error?
+    private var cancelled = false
+    private var finished = false
+    private weak var task: URLSessionDataTask?
+
+    func start(task: URLSessionDataTask, continuation: CheckedContinuation<HTTPReply, Error>) {
+        var shouldResumeError: Error?
+        lock.withLock {
+            self.task = task
+            if finished {
+                shouldResumeError = failure ?? CancellationError()
+            } else if cancelled {
+                finished = true
+                shouldResumeError = CancellationError()
+            } else {
+                self.continuation = continuation
+            }
+        }
+        if let shouldResumeError {
+            continuation.resume(throwing: shouldResumeError)
+            return
+        }
+        task.delegate = self
+        task.resume()
+    }
+
+    func cancel() {
+        let activeTask: URLSessionDataTask? = lock.withLock {
+            cancelled = true
+            return task
+        }
+        activeTask?.cancel()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+        do {
+            let http = try URLSessionTransport.checkedHTTP(response)
+            lock.withLock {
+                httpResponse = http
+                if http.expectedContentLength > 0 {
+                    data.reserveCapacity(min(Int(http.expectedContentLength), URLSessionTransport.maxReplyBytes))
+                }
+            }
+            completionHandler(.allow)
+        } catch {
+            lock.withLock {
+                if failure == nil { failure = error }
+            }
+            completionHandler(.cancel)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
+        let exceeded = lock.withLock { () -> Bool in
+            guard failure == nil else { return false }
+            guard data.count + chunk.count <= URLSessionTransport.maxReplyBytes else {
+                failure = ClientError.unreadable
+                return true
+            }
+            data.append(chunk)
+            return false
+        }
+        if exceeded {
+            dataTask.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let result: (CheckedContinuation<HTTPReply, Error>?, Result<HTTPReply, Error>) = lock.withLock {
+            guard !finished else { return (nil, .failure(CancellationError())) }
+            finished = true
+            let cont = continuation
+            continuation = nil
+            if cancelled {
+                return (cont, .failure(CancellationError()))
+            }
+            if let failure {
+                return (cont, .failure(failure))
+            }
+            if let error {
+                return (cont, .failure(error))
+            }
+            if let httpResponse {
+                return (cont, .success(HTTPReply(data: data, status: httpResponse.statusCode)))
+            }
+            return (cont, .failure(ClientError.unreadable))
+        }
+        if let cont = result.0 {
+            cont.resume(with: result.1)
+        }
+    }
+}
+#endif
+
+public final class URLSessionTransport: DaemonTransport, @unchecked Sendable {
     static let maxReplyBytes = 4 * 1_024 * 1_024
     private let session: URLSession
 
@@ -236,26 +342,25 @@ public struct URLSessionTransport: DaemonTransport {
         configuration.timeoutIntervalForResource = 3_600
         session = URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
     }
+
+    deinit {
+        session.finishTasksAndInvalidate()
+    }
+
     public func send(_ request: URLRequest) async throws -> HTTPReply {
         #if canImport(Darwin)
-        // Apple platforms stream ordinary API replies too: reject an announced
-        // oversize before buffering and stop at the hard cap even for chunked
-        // or dishonest responses.
-        let (bytes, response) = try await session.bytes(for: request)
-        let http = try Self.checkedHTTP(response)
-        var data = Data()
-        if http.expectedContentLength > 0 {
-            data.reserveCapacity(min(Int(http.expectedContentLength), Self.maxReplyBytes))
+        try Task.checkCancellation()
+        let delegate = BoundedDataDelegate()
+        let dataTask = session.dataTask(with: request)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                delegate.start(task: dataTask, continuation: continuation)
+            }
+        } onCancel: {
+            delegate.cancel()
         }
-        for try await byte in bytes {
-            try Task.checkCancellation()
-            try Self.append(byte, to: &data)
-        }
-        return HTTPReply(data: data, status: http.statusCode)
         #else
-        // FoundationNetworking does not expose URLSession.AsyncBytes. Keep the
-        // same contract for package tests and non-Apple tools, with a post-read
-        // hard cap; shipping Apple clients use the streaming branch above.
+        // FoundationNetworking does not expose URLSessionDataDelegate per-task buffering cleanly.
         let (data, response) = try await session.data(for: request)
         let http = try Self.checkedHTTP(response)
         guard data.count <= Self.maxReplyBytes else { throw ClientError.unreadable }
@@ -749,17 +854,26 @@ extension DaemonClient {
 
 extension DaemonClient {
     /// Interactive fast path for physical iPhone volume buttons, bypassing review sheets.
-    public func adjustVolume(delta: Int, in zone: Zone, group: Bool, timeout: TimeInterval = 5) async throws -> CommandReceipt {
+    public func adjustVolume(delta: Int, in zone: Zone, room: String? = nil, group: Bool, timeout: TimeInterval = 5) async throws -> CommandReceipt {
         try Task.checkCancellation()
         guard delta != 0 && (-100...100).contains(delta) else {
             throw ContractError.invalid("Choose a volume change of 1 to 100 points.")
         }
         _ = try zone.validated()
+        let targetAddress: String
+        if let room {
+            guard zone.members.contains(room) else {
+                throw ContractError.invalid("The room no longer belongs to this group.")
+            }
+            targetAddress = RoomID(household: zone.household, room: room).address
+        } else {
+            targetAddress = zone.id.address
+        }
         var body: [String: JSONValue] = [
-            "zone": .string(zone.id.address),
+            "zone": .string(targetAddress),
             "delta": .integer(Int64(delta))
         ]
-        let applyGroup = group && zone.members.count > 1
+        let applyGroup = room == nil && group && zone.members.count > 1
         if applyGroup { body["group"] = .bool(true) }
         var request = URLRequest(url: try endpoint.resource(["volume"]),
                                  cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
@@ -890,5 +1004,37 @@ extension DaemonClient {
     /// Direct queue add for resolved catalog items (Apple Music, URLs).
     public func queueAdd(_ uri: String, title: String?, next: Bool, in zone: Zone) async throws -> CommandReceipt {
         try await perform(.queueAdd(uri, next: next, title: title), in: zone)
+    }
+
+    /// Direct seek for timeline scrubbing without review sheet friction.
+    public func seek(_ seconds: UInt32, in zone: Zone) async throws -> CommandReceipt {
+        try await perform(.seek(seconds), in: zone)
+    }
+
+    /// Direct group join from the room picker.
+    public func joinRoom(_ room: String, from source: Zone, to target: Zone) async throws -> CommandReceipt {
+        try await perform(.join(room: room, to: target.id), in: source)
+    }
+
+    /// Direct ungroup from the room picker.
+    public func ungroupRoom(_ room: String, in zone: Zone) async throws -> CommandReceipt {
+        try await perform(.leave(room: room), in: zone)
+    }
+
+    /// Pause all rooms in the active house.
+    public func pauseEverywhere(timeout: TimeInterval = 30) async throws -> CommandReceipt {
+        try Task.checkCancellation()
+        var request = URLRequest(url: try endpoint.resource(["pause"]),
+                                 cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(["zone": "everywhere"])
+        try Task.checkCancellation()
+        let reply = try await transport.send(request)
+        try Self.check(reply)
+        let report = try Self.decode(Outcome.self, from: reply.data)
+        guard !report.done.isEmpty else { throw ClientError.unreadable }
+        return CommandReceipt(title: report.done, detail: report.detail)
     }
 }

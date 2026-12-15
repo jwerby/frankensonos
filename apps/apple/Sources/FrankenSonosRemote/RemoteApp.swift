@@ -154,6 +154,9 @@ private enum HouseSnapshotCache {
         guard snapshot.observedAt != lastSavedObservedAt || room != lastSavedRoom else { return }
         lastSavedObservedAt = snapshot.observedAt
         lastSavedRoom = room
+        if let address = room?.address {
+            UserDefaults.standard.set(address, forKey: "frankensonos.activeRoom")
+        }
         HouseSnapshotCache.save(CachedHouseState(endpoint: endpoint, snapshot: snapshot, selectedRoom: room))
     }
 
@@ -317,7 +320,7 @@ private enum HouseSnapshotCache {
                                                         Text(house.name).font(.headline).foregroundStyle(.primary)
                                                         if house.isPrimary {
                                                             Text("Primary")
-                                                                .font(.caption2.weight(.semibold))
+                                                                .font(.caption.weight(.semibold))
                                                                 .padding(.horizontal, 6).padding(.vertical, 2)
                                                                 .background(.secondary.opacity(0.16), in: Capsule())
                                                                 .foregroundStyle(.secondary)

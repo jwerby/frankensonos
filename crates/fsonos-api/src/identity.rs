@@ -563,4 +563,12 @@ mod tests {
             .insert(LOCAL_CLIENT, b"mcp-stdio".to_vec());
         assert_eq!(identity.of(&stdio), Client::McpStdio);
     }
+
+    #[test]
+    fn duplicate_poisoned_serve_header_falls_back_to_loopback() {
+        let identity = Identity::behind_serve(Client::LoopbackHttp);
+        let mut req = Request::new(Method::Post, "/pause");
+        req.headers_mut().insert(SERVE_LOGIN, b"\0".to_vec());
+        assert_eq!(identity.of(&req), Client::LoopbackHttp);
+    }
 }

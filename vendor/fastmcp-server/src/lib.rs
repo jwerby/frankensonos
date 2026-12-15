@@ -623,7 +623,7 @@ const HTTP_TERMINAL_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// loop without waiting for the next inbound connection. Two live SSE
 /// listens otherwise keep their writers parked until fixture teardown
 /// burns `HTTP_TERMINAL_DRAIN_TIMEOUT`.
-const HTTP_ACCEPT_CANCEL_POLL: Duration = Duration::from_millis(20);
+const HTTP_ACCEPT_CANCEL_POLL: Duration = Duration::from_millis(200);
 /// Bound the public HTTP lifecycle's cooperative connection drain.  A
 /// synchronous handler which ignores cancellation cannot be preempted, so a
 /// timeout returns a caller-owned handle retaining its still-live child.

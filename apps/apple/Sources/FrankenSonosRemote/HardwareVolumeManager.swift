@@ -97,6 +97,7 @@ final class HardwareVolumeManager: ObservableObject {
         static let stepSize = "frankensonos.hardwareVolume.stepSize"
         static let autoDisarmExternalRoute = "frankensonos.hardwareVolume.autoDisarmExternalRoute"
         static let idleTimeoutMinutes = "frankensonos.hardwareVolume.idleTimeoutMinutes"
+        static let targetSingleRoom = "frankensonos.hardwareVolume.targetSingleRoom"
     }
 
     @Published var mode: HardwareVolumeMode {
@@ -133,6 +134,12 @@ final class HardwareVolumeManager: ObservableObject {
         }
     }
 
+    @Published var targetSingleRoom: Bool {
+        didSet {
+            UserDefaults.standard.set(targetSingleRoom, forKey: DefaultsKey.targetSingleRoom)
+        }
+    }
+
     @Published private(set) var isArmed = false
     @Published private(set) var isPocketRunning = false
     @Published private(set) var lastFeedback: String?
@@ -144,7 +151,7 @@ final class HardwareVolumeManager: ObservableObject {
 
     var onBackgroundDisarm: (@MainActor () -> Void)?
 
-    private weak var model: RemoteModel?
+    private(set) weak var model: RemoteModel?
     private weak var slider: UISlider?
     private var sceneIsActive = true
     private var stopped = false
@@ -199,6 +206,7 @@ final class HardwareVolumeManager: ObservableObject {
         } else {
             self.idleTimeoutMinutes = 10
         }
+        self.targetSingleRoom = defaults.bool(forKey: DefaultsKey.targetSingleRoom)
 
         self.coalescer = VolumeDeltaCoalescer(
             dispatch: { [weak self] zone, delta, group in
@@ -441,7 +449,7 @@ final class HardwareVolumeManager: ObservableObject {
             hapticGenerator.impactOccurred()
         }
 
-        let isGroup = zone.members.count > 1
+        let isGroup = !targetSingleRoom && zone.members.count > 1
         let coalescer = coalescer
         Task {
             await coalescer?.enqueue(delta: delta, zone: zone, group: isGroup)
@@ -454,7 +462,10 @@ final class HardwareVolumeManager: ObservableObject {
         }
         let bgToken = BackgroundTaskToken(name: "FrankenSonosVolume")
         defer { bgToken.end() }
-        return try await model.adjustVolumeImmediately(delta: delta, in: zone, group: group)
+        let room: String? = (!group && zone.members.count > 1)
+            ? (model.selectedRoom?.room ?? zone.coordinatorRoom)
+            : nil
+        return try await model.adjustVolumeImmediately(delta: delta, in: zone, room: room, group: group)
     }
 
     private func handleDispatchResult(_ result: Result<CommandReceipt, Error>, zone: Zone, delta: Int) {
@@ -778,6 +789,17 @@ struct HardwareVolumeCard: View {
         return .secondary
     }
 
+    private var activeRoomName: String {
+        manager.model?.selectedRoom?.room ?? zone.coordinatorRoom
+    }
+
+    private var targetLabel: String {
+        if zone.members.count > 1 && !manager.targetSingleRoom {
+            return "Group"
+        }
+        return activeRoomName
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .firstTextBaseline) {
@@ -807,8 +829,16 @@ struct HardwareVolumeCard: View {
                 .lineLimit(2)
                 .frame(maxWidth: .infinity, minHeight: 32, alignment: .topLeading)
 
-            DisclosureGroup("Button settings · \(zone.members.count > 1 ? "Group" : zone.coordinatorRoom)", isExpanded: $showSettings) {
+            DisclosureGroup("Button settings · \(targetLabel)", isExpanded: $showSettings) {
                 VStack(alignment: .leading, spacing: 12) {
+                    if zone.members.count > 1 {
+                        Picker("Control", selection: $manager.targetSingleRoom) {
+                            Text("Group").tag(false)
+                            Text("This room (\(activeRoomName))").tag(true)
+                        }
+                        .pickerStyle(.segmented)
+                    }
+
                     Picker("Step per click", selection: $manager.stepSize) {
                         ForEach([1, 2, 3, 5], id: \.self) { step in
                             Text("\(step)%").tag(step)

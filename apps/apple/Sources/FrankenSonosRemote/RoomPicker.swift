@@ -29,12 +29,19 @@ import FrankenSonosKit
     @ObservedObject var bridge: RemoteBridge
     let select: (RoomID) -> Void
     @State private var query = ""
+    @State private var actionError: String?
     private var model: RemoteModel { bridge.model }
     private var zones: [Zone] { model.house?.snapshot?.zones ?? [] }
     private var households: [String] { Array(Set(zones.map(\.household))).sorted() }
 
     var body: some View {
         List {
+            if let actionError {
+                Section {
+                    Label(actionError, systemImage: "exclamationmark.triangle")
+                        .font(.callout).foregroundStyle(.orange)
+                }
+            }
             ForEach(households, id: \.self) { household in
                 Section(household) {
                     ForEach(zones.filter { $0.household == household }) { zone in
@@ -77,42 +84,101 @@ import FrankenSonosKit
         let id = RoomID(household: zone.household, room: room)
         let selected = model.selectedRoom == id
         let state = model.house?.snapshot?.states[zone.id]
+        let roomState = model.house?.snapshot?.states[id]
         let unavailable = model.house?.snapshot?.failures[id] != nil
         let companions = zone.members.filter { $0 != room }
-        return Button { select(id) } label: {
-            HStack(spacing: 14) {
-                Image(systemName: companions.isEmpty ? "hifispeaker.fill" : "hifispeaker.2.fill")
-                    .font(.title3).foregroundStyle(selected ? RemoteStyle.accent : .secondary)
-                    .frame(width: 32).accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(room).font(.headline).foregroundStyle(.primary)
-                    Text(unavailable ? "Room unavailable" : (state?.track?.displayTitle ?? (state == nil ? "Playback unavailable" : "Ready to listen")))
-                        .font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
-                    if !unavailable, state?.hasPlaybackError == true {
-                        Label(model.house?.isFresh(for: zone.id) == true ? "Playback error" : "Last known playback error",
-                              systemImage: "exclamationmark.triangle")
-                            .font(.caption).foregroundStyle(.orange)
+        let activeZone = model.selectedZone
+        let canGroupControl = model.canPrepare
+            && activeZone != nil
+            && activeZone?.household == zone.household
+            && room != activeZone?.coordinatorRoom
+        let isGroupedWithActive = activeZone?.members.contains(room) == true
+
+        return HStack(spacing: 10) {
+            Button { select(id) } label: {
+                HStack(spacing: 14) {
+                    Image(systemName: companions.isEmpty ? "hifispeaker.fill" : "hifispeaker.2.fill")
+                        .font(.title3).foregroundStyle(selected ? RemoteStyle.accent : .secondary)
+                        .frame(width: 32).accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 6) {
+                            Text(room).font(.headline).foregroundStyle(.primary)
+                            if let vol = roomState?.volume {
+                                Text("\(vol)%")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Text(unavailable ? "Room unavailable" : (state?.track?.displayTitle ?? (state == nil ? "Playback unavailable" : "Ready to listen")))
+                            .font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+                        if !unavailable, state?.hasPlaybackError == true {
+                            Label(model.house?.isFresh(for: zone.id) == true ? "Playback error" : "Last known playback error",
+                                  systemImage: "exclamationmark.triangle")
+                                .font(.caption).foregroundStyle(.orange)
+                        }
+                        if !companions.isEmpty {
+                            Text("With " + companions.joined(separator: ", "))
+                                .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                        }
                     }
-                    if !companions.isEmpty {
-                        Text("With " + companions.joined(separator: ", "))
-                            .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    Spacer(minLength: 4)
+                    if selected {
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(RemoteStyle.accent)
+                            .accessibilityLabel("Selected")
                     }
                 }
-                Spacer(minLength: 4)
-                if selected {
-                    Image(systemName: "checkmark.circle.fill").foregroundStyle(RemoteStyle.accent)
-                        .accessibilityLabel("Selected")
-                } else if state?.isPlaying == true && state?.hasPlaybackError != true {
-                    Image(systemName: "waveform").foregroundStyle(RemoteStyle.accent)
-                        .accessibilityLabel("Playing")
-                }
+                .frame(minHeight: 60).padding(.vertical, 6).contentShape(Rectangle())
             }
-            .frame(minHeight: 60).padding(.vertical, 6).contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .disabled(model.actionPhase == .confirming)
+            .accessibilityElement(children: .combine)
+            .accessibilityHint("Select this room without changing its music.")
+
+            if let state, !unavailable {
+                Button {
+                    runRoomAction { _ = try await model.sendImmediateTransport(.togglePlayPause, in: zone) }
+                } label: {
+                    Image(systemName: state.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.body)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .disabled(!model.canPrepare)
+                .accessibilityLabel(state.isPlaying ? "Pause \(room)" : "Play \(room)")
+            }
+
+            if canGroupControl, let target = activeZone {
+                Button {
+                    runRoomAction {
+                        if isGroupedWithActive {
+                            _ = try await model.ungroupRoomImmediately(room, in: target)
+                        } else {
+                            _ = try await model.joinRoomImmediately(room, from: zone, to: target)
+                        }
+                    }
+                } label: {
+                    Image(systemName: isGroupedWithActive ? "minus.circle" : "plus.circle")
+                        .font(.body)
+                        .foregroundStyle(isGroupedWithActive ? Color.secondary : RemoteStyle.accent)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(isGroupedWithActive ? "Ungroup \(room)" : "Group \(room) with \(target.title)")
+            }
         }
-        .buttonStyle(.plain)
-        .disabled(model.actionPhase == .confirming)
-        .accessibilityElement(children: .combine)
-        .accessibilityHint("Select this room without changing its music.")
+    }
+
+    private func runRoomAction(_ work: @escaping @MainActor () async throws -> Void) {
+        actionError = nil
+        Task { @MainActor in
+            do {
+                try await work()
+            } catch {
+                actionError = error.localizedDescription
+            }
+        }
     }
 }
 #endif

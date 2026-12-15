@@ -753,9 +753,7 @@ impl Parser {
         // Set headers (using optimized insert to avoid double allocation)
         for header in headers.iter() {
             let header = header?;
-            request
-                .headers_mut()
-                .insert_from_slice(header.name(), header.value());
+            insert_request_header(request.headers_mut(), header.name(), header.value());
         }
 
         // Set body
@@ -938,9 +936,7 @@ impl StatefulParser {
                     // Use optimized insert to avoid double allocation
                     for header in headers.iter() {
                         let header = header?;
-                        request
-                            .headers_mut()
-                            .insert_from_slice(header.name(), header.value());
+                        insert_request_header(request.headers_mut(), header.name(), header.value());
                     }
 
                     let body_length = headers.body_length();
@@ -1002,6 +998,19 @@ impl StatefulParser {
 impl Default for StatefulParser {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn insert_request_header(headers: &mut fastapi_core::Headers, name: &str, value: &[u8]) {
+    let is_identity_header = name.eq_ignore_ascii_case("tailscale-user-login")
+        || name.eq_ignore_ascii_case("x-fsonos-cli-token")
+        || name.eq_ignore_ascii_case("x-fsonos-client");
+    if is_identity_header && headers.contains(name) {
+        // Poison duplicate single-value identity headers with NUL so
+        // downstream parsers fail closed instead of accepting the last value.
+        headers.insert_from_slice(name, b"\0");
+    } else {
+        headers.insert_from_slice(name, value);
     }
 }
 
@@ -2396,5 +2405,15 @@ mod tests {
         // No more requests buffered
         let r4 = parser.feed(&[]).unwrap();
         assert!(matches!(r4, ParseStatus::Incomplete));
+    }
+
+    #[test]
+    fn duplicate_identity_headers_poison_with_nul() {
+        let mut parser = StatefulParser::new();
+        let raw = b"POST /pause HTTP/1.1\r\nHost: localhost\r\nTailscale-User-Login: attacker@example.com\r\ntailscale-user-login: owner@example.com\r\n\r\n";
+        let ParseStatus::Complete { request, .. } = parser.feed(raw).unwrap() else {
+            panic!("expected complete request");
+        };
+        assert_eq!(request.headers().get("Tailscale-User-Login"), Some(b"\0".as_slice()));
     }
 }
