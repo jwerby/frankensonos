@@ -4,8 +4,13 @@ import FrankenSonosKit
 
 @MainActor struct RemoteScreen: View {
     @ObservedObject var bridge: RemoteBridge
+    let savedHouses: [SavedHouse]
     let openSpotify: () -> Void
     let openActivity: () -> Void
+    let switchHouse: (SavedHouse) -> Void
+    let addHouse: (String, String, Bool) throws -> Void
+    let removeHouse: (UUID) -> Void
+    let setPrimaryHouse: (UUID) -> Void
     let disconnect: () -> Void
     @State private var destination: Destination = .listen
     @State private var musicPanel: RemoteModel.Panel = .library
@@ -15,8 +20,17 @@ import FrankenSonosKit
     @State private var showDiagnostics = false
     @State private var pauseFadeSeconds: UInt32 = 10
     @State private var quickActionError: String?
+    @State private var newHouseName = ""
+    @State private var newHouseOrigin = ""
+    @State private var newHouseAllowHTTP = false
+    @State private var newHouseError: String?
+    @State private var showAddHouseForm = false
     @AppStorage("frankensonos.preferredMusicService") private var preferredServiceRaw = PreferredMusicService.both.rawValue
     private var model: RemoteModel { bridge.model }
+
+    private var canSwitchHouse: Bool {
+        !(model.preferences.isEngaged || model.playlistManagement.isEngaged || model.favoriteManagement.isEngaged || model.announcements.isEngaged || model.actionPhase != .idle || model.review != nil || model.scheduleReview != nil || model.undoReview != nil || model.sceneMutationReview != nil)
+    }
 
     private enum Destination: String, CaseIterable {
         case listen, music, dj, house
@@ -195,6 +209,22 @@ import FrankenSonosKit
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Menu {
+                    if savedHouses.count > 1 {
+                        Menu("Switch house", systemImage: "house.and.flag") {
+                            ForEach(savedHouses) { house in
+                                Button {
+                                    switchHouse(house)
+                                } label: {
+                                    if house.id == bridge.houseID {
+                                        Label(house.name, systemImage: "checkmark")
+                                    } else {
+                                        Text(house.name)
+                                    }
+                                }
+                            }
+                        }
+                        .disabled(!canSwitchHouse)
+                    }
                     Button("Pause everywhere", systemImage: "pause.circle") { model.prepare(.pauseEverywhere(.init())) }
                         .disabled(!model.canPrepare)
                     Button("Refresh house", systemImage: "arrow.clockwise") { model.refresh() }
@@ -207,8 +237,8 @@ import FrankenSonosKit
                         .disabled(!model.canSchedule)
                     Button("Announcement jobs", systemImage: "list.bullet.clipboard") { model.announcements.open() }
                         .disabled(!model.canSchedule)
-                    Button("Connection details", systemImage: "network") { showConnection = true }
-                        .disabled(model.preferences.isEngaged || model.playlistManagement.isEngaged || model.favoriteManagement.isEngaged || model.announcements.isEngaged || model.actionPhase != .idle || model.review != nil || model.scheduleReview != nil || model.undoReview != nil || model.sceneMutationReview != nil)
+                    Button("Houses & connection", systemImage: "network") { showConnection = true }
+                        .disabled(!canSwitchHouse)
                 } label: {
                     Image(systemName: "ellipsis.circle").frame(minWidth: 44, minHeight: 44)
                 }.accessibilityLabel("House options")
@@ -220,28 +250,58 @@ import FrankenSonosKit
     }
 
     private var roomContext: some View {
-        Button { showRooms = true } label: {
-            HStack(spacing: 12) {
-                Image(systemName: "hifispeaker.2.fill").foregroundStyle(RemoteStyle.accent)
-                    .font(.title3).accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(model.selectedZone?.title ?? "Choose a room")
-                        .font(.headline).foregroundStyle(.primary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if let zone = model.selectedZone {
-                        Text("\(zone.household) · \(zone.members.count == 1 ? "One room" : "\(zone.members.count) rooms together")")
-                            .font(.caption).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 8) {
+            Button { showConnection = true } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "house.fill")
+                    Text(bridge.houseName)
+                    if !bridge.isPrimaryHouse {
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption2)
                     }
                 }
-                Spacer(minLength: 8)
-                Image(systemName: "chevron.down").font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary).accessibilityHidden(true)
+                .font(bridge.isPrimaryHouse ? .caption.weight(.semibold) : .caption.weight(.bold))
+                .foregroundStyle(bridge.isPrimaryHouse ? AnyShapeStyle(.secondary) : AnyShapeStyle(.orange))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    bridge.isPrimaryHouse ? Color.secondary.opacity(0.14) : Color.orange.opacity(0.18),
+                    in: Capsule()
+                )
+                .overlay {
+                    if !bridge.isPrimaryHouse {
+                        Capsule().strokeBorder(Color.orange.opacity(0.45), lineWidth: 1)
+                    }
+                }
             }
-            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .disabled(!canSwitchHouse)
+            .accessibilityLabel("Active house: \(bridge.houseName)")
+            .accessibilityHint("Switch or manage saved houses.")
+
+            Button { showRooms = true } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "hifispeaker.2.fill").foregroundStyle(RemoteStyle.accent)
+                        .font(.title3).accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(model.selectedZone?.title ?? "Choose a room")
+                            .font(.headline).foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let zone = model.selectedZone {
+                            Text("\(zone.household) · \(zone.members.count == 1 ? "One room" : "\(zone.members.count) rooms together")")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer(minLength: 8)
+                    Image(systemName: "chevron.down").font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary).accessibilityHidden(true)
+                }
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).disabled(!canSwitchHouse)
+            .accessibilityHint("Choose a room or group to control.")
         }
-        .buttonStyle(.plain).disabled(model.preferences.isEngaged || model.playlistManagement.isEngaged || model.favoriteManagement.isEngaged || model.announcements.isEngaged || model.actionPhase != .idle || model.review != nil || model.scheduleReview != nil || model.undoReview != nil || model.sceneMutationReview != nil)
-        .accessibilityHint("Choose a room or group to control.")
     }
 
     private var shouldShowConnectionStatus: Bool {
@@ -564,7 +624,16 @@ import FrankenSonosKit
     private var connectionDetails: some View {
         NavigationStack {
             Form {
-                Section("Your daemon") {
+                Section("Active house") {
+                    HStack {
+                        Text(bridge.houseName).font(.headline)
+                        Spacer()
+                        if !bridge.isPrimaryHouse {
+                            Text("Secondary house")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.orange)
+                        }
+                    }
                     Text(bridge.endpoint).font(.callout).textSelection(.enabled)
                     Label(model.house?.isConnected == true && model.active ? "Live connection" : "Connection needs attention",
                           systemImage: model.house?.isConnected == true && model.active ? "checkmark.circle" : "wifi.exclamationmark")
@@ -574,14 +643,97 @@ import FrankenSonosKit
                     if let problem = model.house?.problem { Text(problem).font(.callout).textSelection(.enabled) }
                     Button("Refresh house") { model.refresh() }.disabled(!model.active)
                 }
+                if !savedHouses.isEmpty {
+                    Section("Saved houses") {
+                        ForEach(savedHouses) { house in
+                            let isCurrent = house.id == bridge.houseID
+                            HStack(spacing: 12) {
+                                Button {
+                                    guard !isCurrent else { return }
+                                    showConnection = false
+                                    switchHouse(house)
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        Image(systemName: isCurrent ? "checkmark.circle.fill" : "house.fill")
+                                            .foregroundStyle(isCurrent ? RemoteStyle.accent : (house.isPrimary ? .secondary : .orange))
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            HStack(spacing: 6) {
+                                                Text(house.name).foregroundStyle(.primary)
+                                                if house.isPrimary {
+                                                    Text("Primary")
+                                                        .font(.caption2.weight(.semibold))
+                                                        .padding(.horizontal, 6).padding(.vertical, 2)
+                                                        .background(.secondary.opacity(0.16), in: Capsule())
+                                                        .foregroundStyle(.secondary)
+                                                }
+                                            }
+                                            Text(house.displayHost)
+                                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                        }
+                                        Spacer(minLength: 0)
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(isCurrent || !canSwitchHouse)
+                            }
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                Button(role: .destructive) {
+                                    if isCurrent { showConnection = false }
+                                    removeHouse(house.id)
+                                } label: {
+                                    Label("Remove", systemImage: "trash")
+                                }
+                                if !house.isPrimary {
+                                    Button {
+                                        setPrimaryHouse(house.id)
+                                    } label: {
+                                        Label("Make primary", systemImage: "star")
+                                    }
+                                    .tint(.accentColor)
+                                }
+                            }
+                            .contextMenu {
+                                if !house.isPrimary {
+                                    Button("Make primary", systemImage: "star") {
+                                        setPrimaryHouse(house.id)
+                                    }
+                                }
+                                Button("Remove", systemImage: "trash", role: .destructive) {
+                                    if isCurrent { showConnection = false }
+                                    removeHouse(house.id)
+                                }
+                            }
+                        }
+                    }
+                }
                 Section {
-                    Button("Change house") { showConnection = false; disconnect() }
+                    DisclosureGroup("Add a house", isExpanded: $showAddHouseForm) {
+                        TextField("House name", text: $newHouseName)
+                        TextField("https://your-daemon.your-tailnet.ts.net", text: $newHouseOrigin)
+                            #if os(iOS)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            #endif
+                        Toggle("Allow local HTTP", isOn: $newHouseAllowHTTP)
+                        if let newHouseError {
+                            Text(newHouseError).font(.caption).foregroundStyle(.red)
+                        }
+                        Button("Save & connect") {
+                            saveNewHouse()
+                        }
+                        .disabled(newHouseOrigin.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !canSwitchHouse)
+                    }
+                }
+                Section {
+                    Button("Disconnect") { showConnection = false; disconnect() }
                         .disabled(model.actionPhase == .confirming)
                 } footer: {
                     Text("Music, sleep timers and schedules continue when you close or disconnect this remote.")
                 }
             }
-            .navigationTitle("Connection")
+            .navigationTitle("Houses & connection")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
@@ -589,9 +741,23 @@ import FrankenSonosKit
         }
         .frame(maxWidth: 600)
         #if os(macOS)
-        .frame(minWidth: 420, minHeight: 360)
+        .frame(minWidth: 420, minHeight: 420)
         #endif
         .presentationDetents([.medium, .large])
+    }
+
+    private func saveNewHouse() {
+        do {
+            try addHouse(newHouseName, newHouseOrigin, newHouseAllowHTTP)
+            newHouseName = ""
+            newHouseOrigin = ""
+            newHouseAllowHTTP = false
+            newHouseError = nil
+            showAddHouseForm = false
+            showConnection = false
+        } catch {
+            newHouseError = error.localizedDescription
+        }
     }
 
     private var preferredService: PreferredMusicService {

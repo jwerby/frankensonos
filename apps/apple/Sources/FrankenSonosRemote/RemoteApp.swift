@@ -23,13 +23,13 @@ import AppKit
 }
 
 private enum HouseSnapshotCache {
-    private static var fileURL: URL? {
+    private static func fileURL(for endpoint: String) -> URL? {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
-            .appendingPathComponent("frankensonos-house-cache.json")
+            .appendingPathComponent(SavedHouseStore.cacheFilename(for: endpoint))
     }
 
     static func load(for endpoint: String) -> CachedHouseState? {
-        guard let url = fileURL,
+        guard let url = fileURL(for: endpoint),
               let data = try? Data(contentsOf: url),
               let cached = try? JSONDecoder().decode(CachedHouseState.self, from: data),
               cached.endpoint == endpoint else { return nil }
@@ -37,15 +37,15 @@ private enum HouseSnapshotCache {
     }
 
     static func save(_ state: CachedHouseState) {
-        guard let url = fileURL else { return }
+        guard let url = fileURL(for: state.endpoint) else { return }
         Task.detached(priority: .utility) {
             guard let data = try? JSONEncoder().encode(state) else { return }
             try? data.write(to: url, options: .atomic)
         }
     }
 
-    static func clear() {
-        guard let url = fileURL else { return }
+    static func clear(for endpoint: String) {
+        guard let url = fileURL(for: endpoint) else { return }
         try? FileManager.default.removeItem(at: url)
     }
 }
@@ -62,6 +62,9 @@ private enum HouseSnapshotCache {
     let settingsReader: ListeningSettingsModel.Reader
     let hardwareVolume = HardwareVolumeManager()
     let endpoint: String
+    let houseID: UUID?
+    let houseName: String
+    let isPrimaryHouse: Bool
     private(set) var reconnectGraceElapsed = false
     private var postChangeScheduled = false
     private var reconnectGraceTask: Task<Void, Never>?
@@ -73,8 +76,11 @@ private enum HouseSnapshotCache {
     private var lastSavedObservedAt: Date?
     private var lastSavedRoom: RoomID?
 
-    init(endpoint: DaemonEndpoint) {
+    init(endpoint: DaemonEndpoint, houseID: UUID? = nil, houseName: String = "Home", isPrimaryHouse: Bool = true) {
         self.endpoint = endpoint.url.absoluteString
+        self.houseID = houseID
+        self.houseName = houseName
+        self.isPrimaryHouse = isPrimaryHouse
         let cached = HouseSnapshotCache.load(for: self.endpoint)
         let client = DaemonClient(endpoint: endpoint)
         settingsReader = { try await client.listeningSettings($0) }
@@ -230,7 +236,7 @@ private enum HouseSnapshotCache {
         hardwareVolume.stop()
         spotify.stop(); activity.stop(); catalog.stop(); rehearsal.stop(); diagnostics.stop(); queueSearch.stop(); spotifySearch.stop(); model.stop()
         if clearCache {
-            HouseSnapshotCache.clear()
+            HouseSnapshotCache.clear(for: endpoint)
         }
     }
 }
@@ -239,6 +245,9 @@ private enum HouseSnapshotCache {
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("frankensonos.daemonOrigin") private var origin = ""
     @AppStorage("frankensonos.localHTTP") private var allowHTTP = false
+    @AppStorage("frankensonos.savedHouses") private var savedHousesJSON = ""
+    @State private var store = SavedHouseStore()
+    @State private var houseName = ""
     @State private var bridge: RemoteBridge?
     @State private var problem: String?
     @State private var showSpotify = false
@@ -251,11 +260,18 @@ private enum HouseSnapshotCache {
     var body: some View {
         Group {
             if let bridge {
-                RemoteScreen(bridge: bridge, openSpotify: { showSpotify = true }, openActivity: { showActivity = true }) {
-                    bridge.stopAll(clearCache: true)
-                    showSpotify = false; showActivity = false; pendingReplay = nil
-                    self.bridge = nil
-                }
+                RemoteScreen(
+                    bridge: bridge,
+                    savedHouses: store.houses,
+                    openSpotify: { showSpotify = true },
+                    openActivity: { showActivity = true },
+                    switchHouse: { connect(to: $0) },
+                    addHouse: { name, url, allowLocal in try addHouse(name: name, origin: url, allowLocalHTTP: allowLocal) },
+                    removeHouse: { removeHouse(id: $0) },
+                    setPrimaryHouse: { setPrimaryHouse(id: $0) },
+                    disconnect: { disconnect() }
+                )
+                .id(bridge.endpoint)
                 #if os(iOS)
                 .overlay(alignment: .topLeading) {
                     VolumeSliderHost(manager: bridge.hardwareVolume)
@@ -286,10 +302,57 @@ private enum HouseSnapshotCache {
                             Text("Command your speakers from anywhere on your Tailscale tailnet.")
                                 .font(.title3).foregroundStyle(.secondary)
                         }
+                        if !store.houses.isEmpty {
+                            VStack(alignment: .leading, spacing: 14) {
+                                Text("Your houses").font(.title2.bold())
+                                ForEach(store.houses) { house in
+                                    HStack(spacing: 12) {
+                                        Button { connect(to: house) } label: {
+                                            HStack(spacing: 12) {
+                                                Image(systemName: "house.fill")
+                                                    .foregroundStyle(house.isPrimary ? RemoteStyle.accent : .orange)
+                                                    .accessibilityHidden(true)
+                                                VStack(alignment: .leading, spacing: 2) {
+                                                    HStack(spacing: 6) {
+                                                        Text(house.name).font(.headline).foregroundStyle(.primary)
+                                                        if house.isPrimary {
+                                                            Text("Primary")
+                                                                .font(.caption2.weight(.semibold))
+                                                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                                                .background(.secondary.opacity(0.16), in: Capsule())
+                                                                .foregroundStyle(.secondary)
+                                                        }
+                                                    }
+                                                    Text(house.displayHost)
+                                                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                                }
+                                                Spacer(minLength: 8)
+                                                Image(systemName: "arrow.right.circle.fill")
+                                                    .foregroundStyle(RemoteStyle.accent)
+                                                    .font(.title3)
+                                            }
+                                            .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        Button(role: .destructive) { removeHouse(id: house.id) } label: {
+                                            Image(systemName: "trash")
+                                                .frame(minWidth: 32, minHeight: 32)
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .accessibilityLabel("Remove \(house.name)")
+                                    }
+                                    .padding(.vertical, 4)
+                                }
+                            }
+                            .remoteCard()
+                        }
                         VStack(alignment: .leading, spacing: 16) {
-                            Text("Connect to your house").font(.title2.bold())
-                            Text("Enter the HTTPS address of your FrankenSonos daemon.")
+                            Text(store.houses.isEmpty ? "Connect to your house" : "Add a house").font(.title2.bold())
+                            Text("Enter a name and the HTTPS address of your FrankenSonos daemon.")
                                 .foregroundStyle(.secondary)
+                            TextField(store.houses.isEmpty ? "Home" : "House name", text: $houseName)
+                                .textFieldStyle(.roundedBorder)
+                                .accessibilityLabel("House name")
                             TextField("https://your-daemon.your-tailnet.ts.net", text: $origin)
                                 .textFieldStyle(.roundedBorder)
                                 .accessibilityLabel("Daemon address")
@@ -299,14 +362,14 @@ private enum HouseSnapshotCache {
                                 .autocorrectionDisabled()
                                 .submitLabel(.go)
                                 #endif
-                                .onSubmit(connect)
+                                .onSubmit(connectFromForm)
                             if let problem {
                                 Label(problem, systemImage: "exclamationmark.circle")
                                     .foregroundStyle(.red).textSelection(.enabled)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
-                            Button(action: connect) {
-                                Label("Connect", systemImage: "arrow.right")
+                            Button(action: connectFromForm) {
+                                Label(store.houses.isEmpty ? "Connect" : "Save & connect", systemImage: "arrow.right")
                                     .frame(maxWidth: .infinity, minHeight: 36)
                             }
                             .buttonStyle(.borderedProminent).foregroundStyle(RemoteStyle.accentInk)
@@ -335,7 +398,15 @@ private enum HouseSnapshotCache {
         .onAppear {
             guard !restoredConnection else { return }
             restoredConnection = true
-            if !origin.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { connect() }
+            store = SavedHouseStore.load(json: savedHousesJSON, legacyOrigin: origin, legacyAllowLocalHTTP: allowHTTP)
+            if !store.houses.isEmpty {
+                savedHousesJSON = store.encodedJSON()
+            }
+            if let active = store.activeHouse {
+                connect(to: active)
+            } else if !origin.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && store.houses.isEmpty {
+                connectFromForm()
+            }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background {
@@ -373,14 +444,88 @@ private enum HouseSnapshotCache {
         } catch { replayProblem = error.localizedDescription }
     }
 
-    private func connect() {
+    private func connectFromForm() {
+        let trimmedName = houseName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedName = trimmedName.isEmpty && store.houses.isEmpty ? "Home" : trimmedName
         do {
-            let endpoint = try DaemonEndpoint(origin, allowLocalHTTP: allowHTTP)
+            let saved = try store.upsert(
+                name: resolvedName,
+                origin: origin,
+                allowLocalHTTP: allowHTTP,
+                select: true
+            )
+            savedHousesJSON = store.encodedJSON()
+            houseName = ""
+            connect(to: saved)
+        } catch { problem = error.localizedDescription }
+    }
+
+    private func connect(to house: SavedHouse) {
+        do {
+            bridge?.stopAll(clearCache: false)
+            showSpotify = false; showActivity = false; pendingReplay = nil
+            let endpoint = try DaemonEndpoint(house.origin, allowLocalHTTP: house.allowLocalHTTP)
+            store.select(id: house.id)
             origin = endpoint.url.absoluteString
-            let session = RemoteBridge(endpoint: endpoint)
+            allowHTTP = house.allowLocalHTTP
+            savedHousesJSON = store.encodedJSON()
+            let session = RemoteBridge(
+                endpoint: endpoint,
+                houseID: house.id,
+                houseName: house.name,
+                isPrimaryHouse: house.isPrimary
+            )
             bridge = session; problem = nil
             session.model.resume()
         } catch { problem = error.localizedDescription }
+    }
+
+    private func addHouse(name: String, origin: String, allowLocalHTTP: Bool) throws {
+        let saved = try store.upsert(
+            name: name,
+            origin: origin,
+            allowLocalHTTP: allowLocalHTTP,
+            select: true
+        )
+        savedHousesJSON = store.encodedJSON()
+        connect(to: saved)
+    }
+
+    private func removeHouse(id: UUID) {
+        let removedOrigin = store.houses.first { $0.id == id }?.origin
+        if let removedOrigin {
+            HouseSnapshotCache.clear(for: removedOrigin)
+        }
+        let wasCurrent = bridge?.houseID == id
+        store.remove(id: id)
+        savedHousesJSON = store.encodedJSON()
+        if wasCurrent {
+            disconnect()
+        } else if let current = bridge,
+                  let active = store.activeHouse,
+                  current.houseID == active.id,
+                  current.isPrimaryHouse != active.isPrimary {
+            connect(to: active)
+        }
+    }
+
+    private func setPrimaryHouse(id: UUID) {
+        store.setPrimary(id: id)
+        savedHousesJSON = store.encodedJSON()
+        if let current = bridge,
+           let active = store.activeHouse,
+           current.houseID == active.id,
+           current.isPrimaryHouse != active.isPrimary {
+            connect(to: active)
+        }
+    }
+
+    private func disconnect() {
+        bridge?.stopAll(clearCache: false)
+        showSpotify = false; showActivity = false; pendingReplay = nil
+        store.activeHouseID = nil
+        savedHousesJSON = store.encodedJSON()
+        bridge = nil
     }
 }
 
