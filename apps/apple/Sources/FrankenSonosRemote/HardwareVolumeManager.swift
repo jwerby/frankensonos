@@ -575,13 +575,22 @@ final class HardwareVolumeManager: ObservableObject {
 
         for (command, action) in entries {
             command.isEnabled = true
-            let token = command.addTarget { [weak self] _ in
+            let token = Self.addRemoteTarget(command) { [weak self] in
                 Task { @MainActor [weak self] in
                     await self?.handleRemoteCommand(action)
                 }
-                return .success
             }
             remoteTargets.append((command, token))
+        }
+    }
+
+    nonisolated private static func addRemoteTarget(
+        _ command: MPRemoteCommand,
+        handler: @escaping @Sendable () -> Void
+    ) -> Any {
+        command.addTarget { _ in
+            handler()
+            return .success
         }
     }
 
@@ -634,7 +643,7 @@ final class HardwareVolumeManager: ObservableObject {
         }
         if let artURL = model.artworkURL(for: zone) {
             if cachedArtworkURL == artURL, let image = cachedArtworkImage {
-                info[MPMediaItemPropertyArtwork] = makeArtwork(from: image)
+                info[MPMediaItemPropertyArtwork] = Self.makeArtwork(pngData: image.pngData(), size: image.size)
             } else {
                 fetchArtworkIfNeeded(for: artURL)
             }
@@ -647,9 +656,8 @@ final class HardwareVolumeManager: ObservableObject {
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 
-    private func makeArtwork(from image: UIImage) -> MPMediaItemArtwork {
-        let pngData = image.pngData()
-        return MPMediaItemArtwork(boundsSize: image.size) { _ in
+    nonisolated private static func makeArtwork(pngData: Data?, size: CGSize) -> MPMediaItemArtwork {
+        MPMediaItemArtwork(boundsSize: size) { _ in
             if let pngData, let decoded = UIImage(data: pngData) {
                 return decoded
             }

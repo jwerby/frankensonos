@@ -7,7 +7,7 @@ import UIKit
 import AppKit
 #endif
 
-@MainActor enum RemoteStyle {
+enum RemoteStyle {
     static var accent: Color {
         adaptive(light: (0.192, 0.337, 0.129), dark: (0.824, 0.937, 0.604))
     }

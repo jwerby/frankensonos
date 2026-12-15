@@ -85,6 +85,126 @@ private final class NoRedirects: NSObject, URLSessionTaskDelegate, Sendable {
         completionHandler(nil)
     }
 }
+
+#if canImport(Darwin)
+private final class SSEStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private let continuation: AsyncThrowingStream<EventSignal, Error>.Continuation
+    private var parser = EventParser()
+    private var finished = false
+    private var session: URLSession?
+    private var task: URLSessionDataTask?
+
+    init(continuation: AsyncThrowingStream<EventSignal, Error>.Continuation) {
+        self.continuation = continuation
+    }
+
+    func start(session: URLSession, task: URLSessionDataTask) {
+        lock.lock()
+        let alreadyFinished = finished
+        if !alreadyFinished {
+            self.session = session
+            self.task = task
+        }
+        lock.unlock()
+        if alreadyFinished {
+            task.cancel()
+            session.invalidateAndCancel()
+        } else {
+            task.resume()
+        }
+    }
+
+    func cancel() {
+        finish(throwing: nil, cancelled: true)
+    }
+
+    private func finish(throwing error: Error?, cancelled: Bool = false) {
+        lock.lock()
+        guard !finished else {
+            lock.unlock()
+            return
+        }
+        finished = true
+        let activeSession = session
+        let activeTask = task
+        session = nil
+        task = nil
+        lock.unlock()
+
+        if cancelled || error != nil {
+            activeTask?.cancel()
+            activeSession?.invalidateAndCancel()
+        } else {
+            activeSession?.finishTasksAndInvalidate()
+        }
+        if let error {
+            continuation.finish(throwing: error)
+        } else {
+            continuation.finish()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+              http.value(forHTTPHeaderField: "Content-Type")?.lowercased().hasPrefix("text/event-stream") == true else {
+            completionHandler(.cancel)
+            finish(throwing: ClientError.unreadable)
+            return
+        }
+        continuation.yield(.connected)
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        var events: [ServerEvent] = []
+        var failure: Error?
+
+        lock.lock()
+        if !finished {
+            do {
+                for byte in data {
+                    if let event = try parser.feed(byte) {
+                        events.append(event)
+                    }
+                }
+            } catch {
+                failure = error
+            }
+        } else {
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+
+        if let failure {
+            finish(throwing: failure)
+            return
+        }
+        for event in events {
+            if case .dropped = continuation.yield(.event(event)) {
+                finish(throwing: ClientError.eventOverflow)
+                return
+            }
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let urlError = error as? URLError, urlError.code == .cancelled {
+            finish(throwing: nil)
+        } else {
+            finish(throwing: error)
+        }
+    }
+}
+#endif
+
 public struct URLSessionTransport: DaemonTransport {
     static let maxReplyBytes = 4 * 1_024 * 1_024
     private let session: URLSession
@@ -137,30 +257,21 @@ public struct URLSessionTransport: DaemonTransport {
     }
     public func events(_ request: URLRequest) -> AsyncThrowingStream<EventSignal, Error> {
         AsyncThrowingStream(bufferingPolicy: .bufferingNewest(128)) { continuation in
-            let task = Task {
-                do {
-                    #if canImport(Darwin)
-                    let (bytes, response) = try await session.bytes(for: request)
-                    guard let http = response as? HTTPURLResponse, http.statusCode == 200,
-                          http.value(forHTTPHeaderField: "Content-Type")?.lowercased().hasPrefix("text/event-stream") == true else {
-                        throw ClientError.unreadable
-                    }
-                    continuation.yield(.connected)
-                    var parser = EventParser()
-                    for try await byte in bytes {
-                        try Task.checkCancellation()
-                        if let event = try parser.feed(byte) {
-                            if case .dropped = continuation.yield(.event(event)) { throw ClientError.eventOverflow }
-                        }
-                    }
-                    continuation.finish()
-                    #else
-                    // The native stream is compiled on Apple SDKs. Linux exercises its parser and injected transport.
-                    throw ContractError.invalid("URLSession streaming requires an Apple platform.")
-                    #endif
-                } catch { continuation.finish(throwing: error) }
-            }
-            continuation.onTermination = { @Sendable _ in task.cancel() }
+            #if canImport(Darwin)
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.httpCookieStorage = nil
+            configuration.urlCredentialStorage = nil
+            configuration.urlCache = nil
+            configuration.timeoutIntervalForResource = 3_600
+            let delegate = SSEStreamDelegate(continuation: continuation)
+            let sseSession = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+            let dataTask = sseSession.dataTask(with: request)
+            continuation.onTermination = { @Sendable _ in delegate.cancel() }
+            delegate.start(session: sseSession, task: dataTask)
+            #else
+            // The native stream is compiled on Apple SDKs. Linux exercises its parser and injected transport.
+            continuation.finish(throwing: ContractError.invalid("URLSession streaming requires an Apple platform."))
+            #endif
         }
     }
 }
