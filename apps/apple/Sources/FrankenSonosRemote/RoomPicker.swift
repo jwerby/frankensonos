@@ -59,7 +59,7 @@ import FrankenSonosKit
             }
         }
         .safeAreaInset(edge: .bottom) {
-            if model.house?.isFresh != true {
+            if !model.active || model.house?.isConnected != true || model.house?.phase == .retrying {
                 Label(model.active ? "Reconnecting · showing the last room list" : "Connection suspended",
                       systemImage: "wifi.exclamationmark")
                     .font(.caption).foregroundStyle(.secondary)

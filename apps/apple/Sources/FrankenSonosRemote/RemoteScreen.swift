@@ -14,6 +14,7 @@ import FrankenSonosKit
     @State private var showConnection = false
     @State private var showDiagnostics = false
     @State private var pauseFadeSeconds: UInt32 = 10
+    @State private var quickActionError: String?
     private var model: RemoteModel { bridge.model }
 
     private enum Destination: String, CaseIterable {
@@ -78,7 +79,7 @@ import FrankenSonosKit
         TabView(selection: $destination) {
             ForEach(Destination.allCases, id: \.self) { tab in
                 NavigationStack {
-                    if destination == tab { page(tab) }
+                    page(tab)
                 }
                 .tabItem { Label(tab.title, systemImage: tab.symbol) }
                 .tag(tab)
@@ -229,8 +230,32 @@ import FrankenSonosKit
         .accessibilityHint("Choose a room or group to control.")
     }
 
+    private var shouldShowConnectionStatus: Bool {
+        !model.active
+            || model.house?.isConnected != true
+            || model.house?.snapshot == nil
+            || model.house?.problem != nil
+            || model.house?.phase == .retrying
+            || (model.house?.snapshot?.failures.isEmpty == false)
+    }
+
+    private var showsStaleLabels: Bool {
+        !model.active || model.house?.isConnected != true || model.house?.phase == .retrying
+    }
+
+    private func runImmediateAction(_ work: @escaping @MainActor () async throws -> Void) {
+        quickActionError = nil
+        Task { @MainActor in
+            do {
+                try await work()
+            } catch {
+                quickActionError = error.localizedDescription
+            }
+        }
+    }
+
     @ViewBuilder private var connectionStatus: some View {
-        if !model.active || model.house?.isFresh != true {
+        if shouldShowConnectionStatus {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 10) {
                     Image(systemName: !model.active ? "pause.circle" : model.house?.isConnected == true ? "hifispeaker.2" : "wifi.exclamationmark")
@@ -270,6 +295,10 @@ import FrankenSonosKit
         SonosPlaylistManagementNotice(bridge: bridge)
         FavoriteManagementNotice(bridge: bridge)
         AnnouncementJobsNotice(bridge: bridge)
+        if let quickActionError {
+            ResultNotice(title: "Action could not complete", scope: model.selectedZone?.title ?? "House",
+                         detail: quickActionError, warning: true, dismiss: { self.quickActionError = nil })
+        }
         if let result = model.result {
             ResultNotice(title: result.title, scope: result.destination ?? result.scene.map { "Scene: " + $0 + " · saved house scope" } ?? result.target.address,
                          detail: result.detail, warning: result.kind != .confirmed, dismiss: { model.dismissResult() })
@@ -324,7 +353,7 @@ import FrankenSonosKit
 
     private func playerDetails(_ state: ZoneState, in zone: Zone) -> some View {
         VStack(alignment: .leading, spacing: 14) {
-            Label(model.selectedPlaybackIsFresh ? state.playbackLabel : "Last known: \(state.playbackLabel)",
+            Label(!showsStaleLabels ? state.playbackLabel : "Last known: \(state.playbackLabel)",
                   systemImage: state.hasPlaybackError ? "exclamationmark.triangle" : state.isPlaying ? "waveform" : "music.note")
                 .font(.caption.weight(.semibold)).foregroundStyle(state.hasPlaybackError ? Color.orange : Color.secondary)
             if state.hasPlaybackError {
@@ -376,20 +405,19 @@ import FrankenSonosKit
     private func transport(_ state: ZoneState, in zone: Zone) -> some View {
         HStack(spacing: 28) {
             Spacer(minLength: 0)
-            Button { model.prepare(.previous, in: zone) } label: {
+            Button { runImmediateAction { _ = try await model.sendImmediateTransport(.previous, in: zone) } } label: {
                 Image(systemName: "backward.end.fill").font(.title2).frame(width: 48, height: 56)
-            }.accessibilityLabel("Previous track").accessibilityHint("Opens a review before changing playback.")
-            Button { model.prepare(state.isPlaying ? .pause : .resume, in: zone) } label: {
+            }.accessibilityLabel("Previous track")
+            Button { runImmediateAction { _ = try await model.sendImmediateTransport(.togglePlayPause, in: zone) } } label: {
                 Image(systemName: state.isPlaying ? "pause.fill" : "play.fill")
                     .font(.system(size: 28, weight: .semibold))
                     .foregroundStyle(RemoteStyle.accentInk)
                     .frame(width: 76, height: 76)
                     .background(RemoteStyle.accent, in: Circle())
             }.accessibilityLabel(state.isPlaying ? "Pause" : "Play")
-                .accessibilityHint("Opens a review for \(zone.title).")
-            Button { model.prepare(.next, in: zone) } label: {
+            Button { runImmediateAction { _ = try await model.sendImmediateTransport(.next, in: zone) } } label: {
                 Image(systemName: "forward.end.fill").font(.title2).frame(width: 48, height: 56)
-            }.accessibilityLabel("Next track").accessibilityHint("Opens a review before changing playback.")
+            }.accessibilityLabel("Next track")
             Spacer(minLength: 0)
         }
         .buttonStyle(.plain).disabled(!model.canPrepare).opacity(model.canPrepare ? 1 : 0.45)
@@ -400,14 +428,18 @@ import FrankenSonosKit
         VStack(alignment: .leading, spacing: 16) {
             if zone.members.count > 1 {
                 if let volume = model.selectedState?.groupVolume {
-                    RoomLevelControl(title: "Group volume", level: volume, enabled: model.canPrepare) {
-                        model.prepare(.groupVolume($0), in: zone)
+                    RoomLevelControl(title: "Group volume", level: volume, enabled: model.canPrepare) { level in
+                        runImmediateAction { _ = try await model.setVolumeImmediately(level, in: zone, room: nil, group: true) }
                     }.id("group-" + zone.id.address)
                     HStack {
-                        Button("Lower by 5") { model.prepare(.adjustGroupVolume(by: -5), in: zone) }
+                        Button("Lower by 5") {
+                            runImmediateAction { _ = try await model.adjustVolumeImmediately(delta: -5, in: zone, group: true) }
+                        }
                             .disabled(!model.canPrepare || volume == 0)
                             .accessibilityLabel("Lower group volume by five points")
-                        Button("Raise by 5") { model.prepare(.adjustGroupVolume(by: 5), in: zone) }
+                        Button("Raise by 5") {
+                            runImmediateAction { _ = try await model.adjustVolumeImmediately(delta: 5, in: zone, group: true) }
+                        }
                             .disabled(!model.canPrepare || volume == 100)
                             .accessibilityLabel("Raise group volume by five points")
                     }.buttonStyle(.bordered)
@@ -425,19 +457,21 @@ import FrankenSonosKit
                 let id = RoomID(household: zone.household, room: room)
                 VStack(alignment: .leading, spacing: 8) {
                     if let state = model.house?.snapshot?.states[id] {
-                        if !model.active || model.house?.isFresh(for: id) != true {
+                        if showsStaleLabels {
                             Text("Last known room level").font(.caption).foregroundStyle(.secondary)
                         }
                         if let volume = state.volume {
                             RoomLevelControl(title: zone.members.count == 1 ? "Volume" : room,
                                              level: volume, enabled: model.canPrepare, fade: { level, seconds in
                                 model.prepare(.fadeVolume(level, room: room, seconds: seconds), in: zone)
-                            }) {
-                                model.prepare(.volume($0, room: room), in: zone)
+                            }) { level in
+                                runImmediateAction { _ = try await model.setVolumeImmediately(level, in: zone, room: room, group: false) }
                             }.id(id)
                         } else { Text("\(room) volume is unavailable").font(.callout).foregroundStyle(.secondary) }
                         if let mute = state.mute {
-                            Button { model.prepare(.mute(!mute, room: room), in: zone) } label: {
+                            Button {
+                                runImmediateAction { _ = try await model.setMuteImmediately(!mute, room: room, in: zone) }
+                            } label: {
                                 Label(mute ? "Unmute \(room)" : "Mute \(room)", systemImage: mute ? "speaker.slash.fill" : "speaker.wave.2")
                                     .font(.callout).frame(minHeight: 32)
                             }.buttonStyle(.bordered).disabled(!model.canPrepare)
@@ -496,7 +530,7 @@ import FrankenSonosKit
                             .font(.subheadline.weight(.semibold)).lineLimit(1).foregroundStyle(.primary)
                         Text(model.selectedZone?.title ?? "").font(.caption).lineLimit(1).foregroundStyle(.secondary)
                         if let state = model.selectedState, state.hasPlaybackError {
-                            Label(model.selectedPlaybackIsFresh ? "Playback error" : "Last known playback error",
+                            Label(!showsStaleLabels ? "Playback error" : "Last known playback error",
                                   systemImage: "exclamationmark.triangle")
                                 .font(.caption).foregroundStyle(.orange)
                         }
@@ -505,17 +539,17 @@ import FrankenSonosKit
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityHint("Open Now Playing.")
             if let zone = model.selectedZone, let state = model.selectedState {
-                Button { model.prepare(state.isPlaying ? .pause : .resume, in: zone) } label: {
+                Button { runImmediateAction { _ = try await model.sendImmediateTransport(.togglePlayPause, in: zone) } } label: {
                     Image(systemName: state.isPlaying ? "pause.fill" : "play.fill")
                         .font(.title3).frame(width: 44, height: 44)
                 }.buttonStyle(.plain).disabled(!model.canPrepare)
                     .accessibilityLabel(state.isPlaying ? "Pause in \(zone.title)" : "Play in \(zone.title)")
-                    .accessibilityHint("Opens a review before changing playback.")
             }
         }
-        .padding(.horizontal, 18).padding(.vertical, 10)
-        .background(.regularMaterial)
-        .overlay(alignment: .top) { Divider() }
+        .padding(.horizontal, 16).padding(.vertical, 10)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
+        .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
+        .padding(.horizontal, 12).padding(.bottom, 6)
     }
 
     private var connectionDetails: some View {

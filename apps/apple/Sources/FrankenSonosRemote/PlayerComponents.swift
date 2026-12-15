@@ -127,15 +127,17 @@ extension View {
     let enabled: Bool
     let submit: (Int) -> Void
     let fade: ((Int, UInt32) -> Void)?
-    @State private var fadeSeconds: UInt32 = 0
+    @State private var fadeSeconds: UInt32 = 5
+    @State private var fadeTarget: Double
     @State private var value: Double
-    @State private var hasDraft = false
+    @State private var isDragging = false
 
     init(title: String, level: Int, enabled: Bool, fade: ((Int, UInt32) -> Void)? = nil,
          submit: @escaping (Int) -> Void) {
         self.fade = fade
         self.title = title; self.level = level; self.enabled = enabled; self.submit = submit
         _value = State(initialValue: Double(level))
+        _fadeTarget = State(initialValue: Double(level))
     }
 
     var body: some View {
@@ -143,41 +145,49 @@ extension View {
             HStack(alignment: .firstTextBaseline) {
                 Text(title).font(.headline)
                 Spacer()
-                Text("\(level)%").font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+                Text("\(Int(value))%").font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
             }
             HStack(spacing: 12) {
                 Image(systemName: "speaker.fill").foregroundStyle(.secondary).accessibilityHidden(true)
-                Slider(value: Binding(get: { value }, set: { value = $0; hasDraft = true }), in: 0...100, step: 1)
+                Slider(value: $value, in: 0...100, step: 1, onEditingChanged: { editing in
+                    isDragging = editing
+                    if !editing {
+                        let target = Int(value)
+                        if target != level {
+                            submit(target)
+                        }
+                    }
+                })
                     .disabled(!enabled)
                     .accessibilityLabel("\(title) volume")
-                    .accessibilityValue("\(Int(value)) percent, current volume \(level) percent")
-                    .accessibilityHint("Choose a level, then review the volume change.")
+                    .accessibilityValue("\(Int(value)) percent")
                 Image(systemName: "speaker.wave.3.fill").foregroundStyle(.secondary).accessibilityHidden(true)
             }
-            if hasDraft && Int(value) != level {
-                if fade != nil {
-                    Stepper(fadeSeconds == 0 ? "Change immediately" : "Fade over \(fadeSeconds) seconds",
-                            value: $fadeSeconds, in: 0...60)
-                        .disabled(!enabled)
+            if let fade {
+                DisclosureGroup("Fade level") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Stepper("Target: \(Int(fadeTarget))%", value: $fadeTarget, in: 0...100, step: 2)
+                            .disabled(!enabled)
+                        Stepper("Over \(fadeSeconds) seconds", value: $fadeSeconds, in: 1...60)
+                            .disabled(!enabled)
+                        Button("Review fade to \(Int(fadeTarget))%") {
+                            fade(Int(fadeTarget), fadeSeconds)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(!enabled || Int(fadeTarget) == level)
+                    }
+                    .padding(.top, 6)
                 }
-                ViewThatFits(in: .horizontal) {
-                    HStack { draftButtons }
-                    VStack(alignment: .leading) { draftButtons }
-                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
         }
         .onChange(of: level) { _, current in
-            if !hasDraft || Int(value) == current { value = Double(current); hasDraft = false }
+            if !isDragging {
+                value = Double(current)
+                fadeTarget = Double(current)
+            }
         }
-    }
-
-    @ViewBuilder private var draftButtons: some View {
-        Button(fadeSeconds == 0 ? "Review \(Int(value))% volume" : "Review volume fade") {
-            if let fade, fadeSeconds > 0 { fade(Int(value), fadeSeconds) }
-            else { submit(Int(value)) }
-        }
-            .buttonStyle(.borderedProminent).foregroundStyle(RemoteStyle.accentInk).disabled(!enabled)
-        Button("Cancel") { value = Double(level); hasDraft = false }.buttonStyle(.bordered)
     }
 }
 

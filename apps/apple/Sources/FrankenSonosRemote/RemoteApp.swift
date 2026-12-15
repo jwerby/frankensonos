@@ -1,7 +1,6 @@
 import Foundation
 
 #if os(macOS) || os(iOS)
-import Combine
 import SwiftUI
 import FrankenSonosKit
 #if os(macOS)
@@ -46,8 +45,6 @@ import AppKit
         queueSearch = QueueSearchModel(client: client)
         spotifySearch = SpotifySearchModel(client: client)
         hardwareVolume.onBackgroundDisarm = { [weak model] in model?.suspend() }
-        hardwareVolume.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
-            .store(in: &cancellables)
         spotifySearch.onChange = { [weak self] in self?.objectWillChange.send() }
         queueSearch.onChange = { [weak self] in self?.objectWillChange.send() }
         diagnostics.onChange = { [weak self] in self?.objectWillChange.send() }
@@ -60,7 +57,6 @@ import AppKit
         }
         spotify.onChange = { [weak self] in self?.objectWillChange.send() }
     }
-    private var cancellables: Set<AnyCancellable> = []
     private func scheduleHardwareSync() {
         guard !hardwareSyncScheduled else { return }
         hardwareSyncScheduled = true
@@ -97,7 +93,8 @@ import AppKit
                 #if os(iOS)
                 .overlay(alignment: .topLeading) {
                     VolumeSliderHost(manager: bridge.hardwareVolume)
-                        .frame(width: 1, height: 1)
+                        .frame(width: 40, height: 40)
+                        .offset(x: -2000, y: -2000)
                         .allowsHitTesting(false)
                 }
                 #endif
@@ -183,6 +180,11 @@ import AppKit
                     if !bridge.hardwareVolume.keepsBackgroundSessionAlive {
                         bridge.model.suspend()
                     }
+                }
+            }
+            else if phase == .inactive {
+                if let bridge {
+                    bridge.hardwareVolume.handleScenePhase(.inactive, model: bridge.model)
                 }
             }
             else if phase == .active {

@@ -289,4 +289,154 @@ struct HardwareVolumeControlTests {
         #expect(requests[3].path == "/resume")
         #expect(requests[3].body["zone"] == .string("Garage@S2"))
     }
+
+    @Test func detectorHandlesUnparkedBoundariesAndRapidOpposingClicks() {
+        var detector = VolumeButtonDetector(anchor: 0.5, initialVolume: 0.0)
+        let t0 = Date(timeIntervalSince1970: 3_000)
+
+        // Unparked at 0.0: pressing Volume Up to 0.0625 must classify as .up, not .down.
+        detector.arm(anchor: 0.5, currentVolume: 0.0, now: t0, suppressionDuration: 0.1)
+        let fromZero = detector.handleOutputVolume(0.0625, at: t0.addingTimeInterval(0.02))
+        #expect(fromZero?.direction == .up)
+
+        // Unparked at 1.0: pressing Volume Down to 0.9375 must classify as .down, not .up.
+        detector.arm(anchor: 0.5, currentVolume: 1.0, now: t0.addingTimeInterval(1.0), suppressionDuration: 0.1)
+        let fromMax = detector.handleOutputVolume(0.9375, at: t0.addingTimeInterval(1.02))
+        #expect(fromMax?.direction == .down)
+
+        // Parked at 0.5: rapid Up -> Up -> Down inside 60ms before reset completes.
+        detector.arm(anchor: 0.5, currentVolume: 0.5, now: t0.addingTimeInterval(2.0), suppressionDuration: 0.1)
+        let click1 = detector.handleOutputVolume(0.5625, at: t0.addingTimeInterval(2.2))
+        let click2 = detector.handleOutputVolume(0.625, at: t0.addingTimeInterval(2.22))
+        let click3 = detector.handleOutputVolume(0.5625, at: t0.addingTimeInterval(2.24))
+        #expect(click1?.direction == .up)
+        #expect(click2?.direction == .up)
+        #expect(click3?.direction == .down)
+    }
+
+    @Test func coalescerClampsAccumulatedDeltaToMaxStepPerFlush() async throws {
+        let recorder = DispatchRecorder()
+        await recorder.setHoldFirst(true)
+        let coalescer = VolumeDeltaCoalescer(
+            maxStepPerFlush: 15,
+            dispatch: { zone, delta, group in
+                try await recorder.record(zone: zone, delta: delta, group: group)
+            }
+        )
+
+        let living = makeZone(room: "Living")
+        await coalescer.enqueue(delta: 3, zone: living, group: false)
+
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while !(await recorder.hasEnteredFirst()) {
+            guard ContinuousClock.now < deadline else {
+                Issue.record("Timed out waiting for first dispatch")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+
+        // Queue +25 while first dispatch is in flight; should clamp to +15.
+        for _ in 0..<5 {
+            await coalescer.enqueue(delta: 5, zone: living, group: false)
+        }
+        await recorder.releaseFirst()
+
+        let flushDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while (await recorder.calls.count) < 2 {
+            guard ContinuousClock.now < flushDeadline else {
+                Issue.record("Timed out waiting for clamped dispatch")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+
+        let calls = await recorder.calls
+        #expect(calls.count == 2)
+        #expect(calls[1].delta == 15)
+    }
+
+    @Test func liveHouseAppliesScalarVolumeDeltaWithoutDroppingFreshness() async throws {
+        actor ScalarTransport: DaemonTransport {
+            let zone = Zone(household: "S2", coordinatorRoom: "Living", members: ["Living"], transportState: "playing")
+            var stateReadCount = 0
+            var streamContinuation: AsyncThrowingStream<EventSignal, Error>.Continuation?
+
+            func send(_ request: URLRequest) async throws -> HTTPReply {
+                let path = request.url?.path ?? ""
+                let encoder = JSONEncoder()
+                encoder.keyEncodingStrategy = .convertToSnakeCase
+                if path == "/zones" {
+                    return HTTPReply(data: try encoder.encode([zone]), status: 200)
+                }
+                stateReadCount += 1
+                let state = ZoneState(zone: zone, transportState: "playing", volume: 20, mute: false,
+                                      groupVolume: 20, track: nil, shuffle: false, repeat: "off")
+                return HTTPReply(data: try encoder.encode(state), status: 200)
+            }
+
+            nonisolated func events(_ request: URLRequest) -> AsyncThrowingStream<EventSignal, Error> {
+                let pair = AsyncThrowingStream<EventSignal, Error>.makeStream()
+                Task { await store(pair.continuation) }
+                return pair.stream
+            }
+
+            private func store(_ continuation: AsyncThrowingStream<EventSignal, Error>.Continuation) {
+                streamContinuation = continuation
+                continuation.yield(.connected)
+            }
+
+            func emitVolume(_ volume: Int) {
+                streamContinuation?.yield(.event(ServerEvent(
+                    id: "42",
+                    kind: "zone.state",
+                    data: "{\"room\":\"Living\",\"volume\":\(volume)}"
+                )))
+            }
+        }
+
+        let transport = ScalarTransport()
+        let client = DaemonClient(endpoint: try DaemonEndpoint("https://pihole2-1.tail96d2b.ts.net"), transport: transport)
+        let live = LiveHouse(client: client)
+
+        let collector = Task<[LiveHouseView], Never> {
+            var collected: [LiveHouseView] = []
+            for await view in live.updates {
+                collected.append(view)
+                if let latest = collected.last,
+                   latest.isFresh,
+                   latest.snapshot?.states[RoomID(household: "S2", room: "Living")]?.volume == 25 {
+                    break
+                }
+            }
+            return collected
+        }
+
+        await live.resume()
+
+        let readyDeadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while (await transport.stateReadCount) < 1 {
+            guard ContinuousClock.now < readyDeadline else {
+                Issue.record("Timed out waiting for initial LiveHouse read")
+                await live.stop()
+                return
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        // Wait briefly for initial .live view to settle before emitting SSE volume delta.
+        try await Task.sleep(for: .milliseconds(100))
+        await transport.emitVolume(25)
+
+        let views = await collector.value
+        try await Task.sleep(for: .milliseconds(350))
+        let finalReadCount = await transport.stateReadCount
+        await live.stop()
+
+        let updated = views.last
+        #expect(updated?.phase == .live)
+        #expect(updated?.isFresh == true)
+        #expect(updated?.snapshot?.states[RoomID(household: "S2", room: "Living")]?.volume == 25)
+        // Only the 1 initial read should have occurred; scalar delta must not trigger an extra GET /state.
+        #expect(finalReadCount == 1)
+    }
 }

@@ -86,6 +86,113 @@ public struct LiveHouseView: Sendable {
     }
 }
 
+private extension LiveHouse {
+    func applyScalarDeltaIfEligible(_ body: [String: JSONValue]) -> Bool {
+        guard active && connected && !full && !readingAll, let snapshot else { return false }
+        guard case .string(let room) = body["room"],
+              !room.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        let deltaKeys = Set(body.keys).subtracting(["room", "player", "household"])
+        let allowedScalarKeys: Set<String> = [
+            "volume", "mute", "group_volume", "group_mute",
+            "shuffle", "repeat", "play_mode", "crossfade"
+        ]
+        guard !deltaKeys.isEmpty && deltaKeys.isSubset(of: allowedScalarKeys) else { return false }
+
+        let householdFilter: String? = if case .string(let h) = body["household"] { h } else { nil }
+        let matchingZones = snapshot.zones.filter { zone in
+            zone.members.contains(room) && (householdFilter == nil || zone.household == householdFilter)
+        }
+        let matches = matchingZones.map { RoomID(household: $0.household, room: room) }
+        guard matches.count == 1, let targetID = matches.first, let targetZone = matchingZones.first else {
+            return false
+        }
+        guard snapshot.failures[targetID] == nil,
+              let existing = snapshot.states[targetID],
+              !readingRooms.contains(targetID),
+              !names.contains(room) else {
+            return false
+        }
+
+        var newVolume = existing.volume
+        if let value = body["volume"] {
+            guard case .integer(let raw) = value, (0...100).contains(raw) else { return false }
+            newVolume = Int(raw)
+        }
+        var newMute = existing.mute
+        if let value = body["mute"] {
+            guard case .bool(let flag) = value else { return false }
+            newMute = flag
+        }
+        var newGroupVolume = existing.groupVolume
+        if let value = body["group_volume"] {
+            guard case .integer(let raw) = value, (0...100).contains(raw) else { return false }
+            newGroupVolume = Int(raw)
+        }
+        var newShuffle = existing.shuffle
+        if let value = body["shuffle"] {
+            guard case .bool(let flag) = value else { return false }
+            newShuffle = flag
+        }
+        var newRepeat = existing.repeat
+        if let value = body["repeat"] {
+            guard case .string(let mode) = value else { return false }
+            newRepeat = mode
+        }
+        var newCrossfade = existing.crossfade
+        if let value = body["crossfade"] {
+            guard case .bool(let flag) = value else { return false }
+            newCrossfade = flag
+        }
+
+        var updatedStates = snapshot.states
+        updatedStates[targetID] = ZoneState(
+            zone: existing.zone,
+            transportState: existing.transportState,
+            volume: newVolume,
+            mute: newMute,
+            groupVolume: newGroupVolume,
+            track: existing.track,
+            shuffle: newShuffle,
+            repeat: newRepeat,
+            transportStatus: existing.transportStatus,
+            trackError: existing.trackError,
+            crossfade: newCrossfade
+        )
+
+        if let groupVol = body["group_volume"], case .integer(let raw) = groupVol, (0...100).contains(raw) {
+            let groupLevel = Int(raw)
+            for member in targetZone.members {
+                let memberID = RoomID(household: targetZone.household, room: member)
+                if memberID != targetID, let memberState = updatedStates[memberID] {
+                    updatedStates[memberID] = ZoneState(
+                        zone: memberState.zone,
+                        transportState: memberState.transportState,
+                        volume: memberState.volume,
+                        mute: memberState.mute,
+                        groupVolume: groupLevel,
+                        track: memberState.track,
+                        shuffle: memberState.shuffle,
+                        repeat: memberState.repeat,
+                        transportStatus: memberState.transportStatus,
+                        trackError: memberState.trackError,
+                        crossfade: memberState.crossfade
+                    )
+                }
+            }
+        }
+
+        self.snapshot = HouseSnapshot(
+            zones: snapshot.zones,
+            states: updatedStates,
+            failures: snapshot.failures,
+            observedAt: snapshot.observedAt,
+            stateObservedAt: snapshot.stateObservedAt
+        )
+        publish(phase)
+        return true
+    }
+}
+
 /// One native client's read-only live session. Resume on foreground entry;
 /// suspend on background entry; stop when the view/session is discarded.
 /// This actor never performs, retries or acknowledges a playback command.
@@ -379,10 +486,16 @@ public actor LiveHouse {
             case "action.logged":
                 if Self.invalidatesPanels(event.data) { invalidatePanels() }
             case "topology.changed", "player.health": invalidate()
-            case "zone.state", "dj.status":
-                let field = event.kind == "zone.state" ? "room" : "zone"
+            case "zone.state":
                 let body = try? JSONDecoder().decode([String: JSONValue].self, from: Data(event.data.utf8))
-                if case .string(let room) = body?[field] { invalidate(room) }
+                if let body, applyScalarDeltaIfEligible(body) {
+                    return
+                }
+                if case .string(let room) = body?["room"] { invalidate(room) }
+                else { invalidate() }
+            case "dj.status":
+                let body = try? JSONDecoder().decode([String: JSONValue].self, from: Data(event.data.utf8))
+                if case .string(let room) = body?["zone"] { invalidate(room) }
                 else { invalidate() }
             default: break
             }

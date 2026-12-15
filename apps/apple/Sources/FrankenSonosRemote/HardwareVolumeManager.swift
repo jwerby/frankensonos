@@ -38,6 +38,7 @@ private final class VolumeSliderContainerView: UIView {
         alpha = 0.01
         volumeView.showsVolumeSlider = true
         volumeView.isUserInteractionEnabled = false
+        clipsToBounds = false
         addSubview(volumeView)
     }
 
@@ -70,7 +71,7 @@ struct VolumeSliderHost: UIViewRepresentable {
     let manager: HardwareVolumeManager
 
     func makeUIView(context: Context) -> UIView {
-        let view = VolumeSliderContainerView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
+        let view = VolumeSliderContainerView(frame: CGRect(x: 0, y: 0, width: 40, height: 40))
         view.onSliderFound = { [weak manager] slider in
             Task { @MainActor in
                 manager?.attachSlider(slider)
@@ -151,6 +152,7 @@ final class HardwareVolumeManager: ObservableObject {
     private var detector = VolumeButtonDetector(anchor: 0.5, initialVolume: 0.5)
     private var coalescer: VolumeDeltaCoalescer?
     private var savedSystemVolume: Float?
+    private var armedExclusive: Bool?
     private var volumeObservation: NSKeyValueObservation?
     private var interruptionObserver: NSObjectProtocol?
     private var routeObserver: NSObjectProtocol?
@@ -161,9 +163,19 @@ final class HardwareVolumeManager: ObservableObject {
     private var feedbackClearTask: Task<Void, Never>?
     private var remoteTargetsInstalled = false
     private var remoteTargets: [(MPRemoteCommand, Any)] = []
+    private let hapticGenerator = UIImpactFeedbackGenerator(style: .light)
 
+    private let artworkSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        config.timeoutIntervalForRequest = 10
+        return URLSession(configuration: config)
+    }()
     private var cachedArtworkURL: URL?
-    private var cachedArtworkImage: UIImage?
+    private var cachedArtworkItem: MPMediaItemArtwork?
+    private var lastNowPlayingSignature: String?
     private var artworkFetchTask: Task<Void, Never>?
     private var lastActivityDate = Date()
 
@@ -190,8 +202,8 @@ final class HardwareVolumeManager: ObservableObject {
 
         self.coalescer = VolumeDeltaCoalescer(
             dispatch: { [weak self] zone, delta, group in
-                try await self?.dispatchVolume(delta: delta, in: zone, group: group)
-                    ?? CommandReceipt(title: "Unavailable", detail: "")
+                guard let self else { throw CancellationError() }
+                return try await self.dispatchVolume(delta: delta, in: zone, group: group)
             },
             onResult: { [weak self] result, zone, delta in
                 await self?.handleDispatchResult(result, zone: zone, delta: delta)
@@ -201,8 +213,9 @@ final class HardwareVolumeManager: ObservableObject {
     }
 
     func attachSlider(_ slider: UISlider) {
+        let isNew = self.slider !== slider
         self.slider = slider
-        if isArmed {
+        if isNew && isArmed {
             parkSliderAtAnchor()
         }
     }
@@ -221,6 +234,11 @@ final class HardwareVolumeManager: ObservableObject {
             sceneIsActive = true
             reconcileSession()
             updateNowPlayingInfo()
+        case .inactive:
+            if mode == .foreground {
+                sceneIsActive = false
+                disarm(restoreVolume: true, reason: nil)
+            }
         case .background:
             sceneIsActive = false
             if mode == .foreground {
@@ -229,15 +247,13 @@ final class HardwareVolumeManager: ObservableObject {
                 reconcileSession()
                 updateNowPlayingInfo()
             }
-        case .inactive:
-            break
         @unknown default:
             break
         }
     }
 
     func rearm() {
-        disarmReason = nil
+        if disarmReason != nil { disarmReason = nil }
         reconcileSession()
     }
 
@@ -246,6 +262,7 @@ final class HardwareVolumeManager: ObservableObject {
         disarm(restoreVolume: true, reason: nil)
         artworkFetchTask?.cancel()
         artworkFetchTask = nil
+        artworkSession.invalidateAndCancel()
         feedbackClearTask?.cancel()
         feedbackClearTask = nil
         if let interruptionObserver {
@@ -260,27 +277,38 @@ final class HardwareVolumeManager: ObservableObject {
 
     private func reconcileSession() {
         guard !stopped, let model, model.selectedZone != nil else {
-            disarm(restoreVolume: true, reason: nil)
+            if isArmed || isPocketRunning {
+                disarm(restoreVolume: true, reason: nil)
+            }
             return
         }
         switch mode {
         case .off:
-            disarm(restoreVolume: true, reason: nil)
+            if isArmed || isPocketRunning {
+                disarm(restoreVolume: true, reason: nil)
+            }
         case .foreground:
-            stopSilentPlayer()
-            isPocketRunning = false
-            teardownRemoteCommands()
-            clearNowPlaying()
+            if isPocketRunning { stopSilentPlayer() }
+            if remoteTargetsInstalled { teardownRemoteCommands() }
+            if lastNowPlayingSignature != nil { clearNowPlaying() }
             if sceneIsActive && model.active {
+                if autoDisarmOnExternalRoute && isExternalAudioRouteActive() {
+                    if isArmed {
+                        disarm(restoreVolume: true, reason: "Paused while using headphones or external audio")
+                    }
+                    return
+                }
                 arm(exclusive: false)
-            } else {
+            } else if isArmed {
                 disarm(restoreVolume: true, reason: nil)
             }
         case .pocket:
             if model.active {
                 if autoDisarmOnExternalRoute && isExternalAudioRouteActive() {
-                    disarm(restoreVolume: true, reason: "Paused while using Bluetooth or CarPlay audio")
-                    if !sceneIsActive { onBackgroundDisarm?() }
+                    if isArmed || isPocketRunning {
+                        disarm(restoreVolume: true, reason: "Paused while using external audio")
+                        if !sceneIsActive { onBackgroundDisarm?() }
+                    }
                     return
                 }
                 arm(exclusive: true)
@@ -288,13 +316,17 @@ final class HardwareVolumeManager: ObservableObject {
                 installRemoteCommands()
                 updateNowPlayingInfo()
                 resetIdleTimerIfNeeded()
-            } else {
+            } else if isArmed || isPocketRunning {
                 disarm(restoreVolume: true, reason: nil)
             }
         }
     }
 
     private func arm(exclusive: Bool) {
+        if isArmed && armedExclusive == exclusive && volumeObservation != nil {
+            return
+        }
+
         let session = AVAudioSession.sharedInstance()
         do {
             let options: AVAudioSession.CategoryOptions = exclusive ? [] : [.mixWithOthers]
@@ -310,17 +342,29 @@ final class HardwareVolumeManager: ObservableObject {
         }
         let current = session.outputVolume
         detector.arm(anchor: 0.5, currentVolume: current, now: Date(), suppressionDuration: 0.4)
-        isArmed = true
+        armedExclusive = exclusive
+        if !isArmed { isArmed = true }
+        if disarmReason != nil { disarmReason = nil }
 
         if volumeObservation == nil {
-            volumeObservation = session.observe(\.outputVolume, options: [.new]) { [weak self] _, change in
-                let observed = change.newValue ?? AVAudioSession.sharedInstance().outputVolume
+            volumeObservation = Self.observeOutputVolume(session) { [weak self] observed in
                 Task { @MainActor [weak self] in
                     self?.handleSystemVolumeChange(observed)
                 }
             }
         }
+        hapticGenerator.prepare()
         parkSliderAtAnchor()
+    }
+
+    nonisolated private static func observeOutputVolume(
+        _ session: AVAudioSession,
+        handler: @escaping @Sendable (Float) -> Void
+    ) -> NSKeyValueObservation {
+        session.observe(\.outputVolume, options: [.new]) { _, change in
+            let observed = change.newValue ?? AVAudioSession.sharedInstance().outputVolume
+            handler(observed)
+        }
     }
 
     private func disarm(restoreVolume: Bool, reason: String?) {
@@ -339,9 +383,10 @@ final class HardwareVolumeManager: ObservableObject {
 
         let previousVolume = savedSystemVolume
         savedSystemVolume = nil
-        isArmed = false
-        isPocketRunning = false
-        if let reason {
+        armedExclusive = nil
+        if isArmed { isArmed = false }
+        if isPocketRunning { isPocketRunning = false }
+        if let reason, disarmReason != reason {
             disarmReason = reason
         }
 
@@ -393,7 +438,7 @@ final class HardwareVolumeManager: ObservableObject {
         resetIdleTimerIfNeeded()
 
         if UIApplication.shared.applicationState == .active {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            hapticGenerator.impactOccurred()
         }
 
         let isGroup = zone.members.count > 1
@@ -434,12 +479,12 @@ final class HardwareVolumeManager: ObservableObject {
 
     private func startSilentPlayer() {
         if let player = silentPlayer, player.isPlaying {
-            isPocketRunning = true
+            if !isPocketRunning { isPocketRunning = true }
             return
         }
         guard let url = Bundle.main.url(forResource: "silence", withExtension: "caf") else {
             showFeedback("Missing silence.caf bundle resource for Pocket Mode.")
-            isPocketRunning = false
+            if isPocketRunning { isPocketRunning = false }
             return
         }
         do {
@@ -449,13 +494,13 @@ final class HardwareVolumeManager: ObservableObject {
             player.prepareToPlay()
             if player.play() {
                 silentPlayer = player
-                isPocketRunning = true
+                if !isPocketRunning { isPocketRunning = true }
             } else {
-                isPocketRunning = false
+                if isPocketRunning { isPocketRunning = false }
                 showFeedback("Could not start Pocket Mode audio session.")
             }
         } catch {
-            isPocketRunning = false
+            if isPocketRunning { isPocketRunning = false }
             showFeedback("Pocket Mode audio failed: \(error.localizedDescription)")
         }
     }
@@ -463,7 +508,7 @@ final class HardwareVolumeManager: ObservableObject {
     private func stopSilentPlayer() {
         silentPlayer?.stop()
         silentPlayer = nil
-        isPocketRunning = false
+        if isPocketRunning { isPocketRunning = false }
     }
 
     private func installAudioNotifications() {
@@ -497,7 +542,7 @@ final class HardwareVolumeManager: ObservableObject {
         case .began:
             if mode == .pocket {
                 stopSilentPlayer()
-                disarm(restoreVolume: false, reason: "Paused for another audio app or call")
+                disarm(restoreVolume: !isExternalAudioRouteActive(), reason: "Paused for another audio app or call")
                 if !sceneIsActive { onBackgroundDisarm?() }
             } else {
                 disarm(restoreVolume: true, reason: nil)
@@ -516,9 +561,9 @@ final class HardwareVolumeManager: ObservableObject {
     }
 
     private func handleRouteChange(reasonRaw: UInt?) {
-        guard mode == .pocket, autoDisarmOnExternalRoute else { return }
+        guard mode != .off, autoDisarmOnExternalRoute else { return }
         if isExternalAudioRouteActive() {
-            disarm(restoreVolume: true, reason: "Paused for Bluetooth or CarPlay audio")
+            disarm(restoreVolume: true, reason: "Paused while using external audio")
             if !sceneIsActive {
                 onBackgroundDisarm?()
             }
@@ -531,7 +576,12 @@ final class HardwareVolumeManager: ObservableObject {
             .carAudio,
             .bluetoothA2DP,
             .bluetoothHFP,
-            .bluetoothLE
+            .bluetoothLE,
+            .headphones,
+            .usbAudio,
+            .airPlay,
+            .HDMI,
+            .lineOut
         ]
         return outputs.contains { externalTypes.contains($0.portType) }
     }
@@ -619,6 +669,7 @@ final class HardwareVolumeManager: ObservableObject {
     }
 
     private func clearNowPlaying() {
+        lastNowPlayingSignature = nil
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
     }
 
@@ -628,6 +679,30 @@ final class HardwareVolumeManager: ObservableObject {
         }
         let state = model.selectedState
         let track = state?.track
+        let artURL = model.artworkURL(for: zone)
+        if let artURL, cachedArtworkURL != artURL {
+            fetchArtworkIfNeeded(for: artURL)
+        } else if artURL == nil {
+            cachedArtworkURL = nil
+            cachedArtworkItem = nil
+            artworkFetchTask?.cancel()
+            artworkFetchTask = nil
+        }
+
+        let hasArt = (artURL != nil && cachedArtworkURL == artURL && cachedArtworkItem != nil)
+        let signature = [
+            zone.id.address,
+            track?.uri ?? "",
+            track?.displayTitle ?? "",
+            track?.creator ?? "",
+            track?.album ?? "",
+            String(state?.isPlaying ?? false),
+            String(track?.durationSecs ?? 0),
+            String(hasArt)
+        ].joined(separator: "|")
+        guard signature != lastNowPlayingSignature else { return }
+        lastNowPlayingSignature = signature
+
         var info: [String: Any] = [
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
             MPMediaItemPropertyTitle: track?.displayTitle ?? zone.title,
@@ -641,48 +716,40 @@ final class HardwareVolumeManager: ObservableObject {
         if let timeline = model.selectedTimeline, let elapsed = timeline.position(at: Date()) {
             info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
         }
-        if let artURL = model.artworkURL(for: zone) {
-            if cachedArtworkURL == artURL, let image = cachedArtworkImage {
-                info[MPMediaItemPropertyArtwork] = Self.makeArtwork(pngData: image.pngData(), size: image.size)
-            } else {
-                fetchArtworkIfNeeded(for: artURL)
-            }
-        } else {
-            cachedArtworkURL = nil
-            cachedArtworkImage = nil
-            artworkFetchTask?.cancel()
-            artworkFetchTask = nil
+        if hasArt, let item = cachedArtworkItem {
+            info[MPMediaItemPropertyArtwork] = item
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 
-    nonisolated private static func makeArtwork(pngData: Data?, size: CGSize) -> MPMediaItemArtwork {
+    nonisolated private static func decodeArtwork(_ data: Data) -> (Data, CGSize)? {
+        guard let image = UIImage(data: data) else { return nil }
+        return (data, image.size)
+    }
+
+    nonisolated private static func makeArtwork(data: Data, size: CGSize) -> MPMediaItemArtwork {
         MPMediaItemArtwork(boundsSize: size) { _ in
-            if let pngData, let decoded = UIImage(data: pngData) {
-                return decoded
-            }
-            return UIImage()
+            UIImage(data: data) ?? UIImage()
         }
     }
 
     private func fetchArtworkIfNeeded(for url: URL) {
         guard cachedArtworkURL != url else { return }
         cachedArtworkURL = url
-        cachedArtworkImage = nil
+        cachedArtworkItem = nil
         artworkFetchTask?.cancel()
-        artworkFetchTask = Task { [weak self] in
-            let config = URLSessionConfiguration.ephemeral
-            config.timeoutIntervalForRequest = 10
-            let session = URLSession(configuration: config)
+        let session = artworkSession
+        artworkFetchTask = Task.detached(priority: .utility) { [weak self] in
             do {
                 let (data, response) = try await session.data(from: url)
                 try Task.checkCancellation()
                 guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
                       data.count <= 2 * 1_024 * 1_024,
-                      let image = UIImage(data: data) else { return }
+                      let (validData, size) = Self.decodeArtwork(data) else { return }
                 await MainActor.run {
                     guard let self, self.cachedArtworkURL == url else { return }
-                    self.cachedArtworkImage = image
+                    self.cachedArtworkItem = Self.makeArtwork(data: validData, size: size)
+                    self.lastNowPlayingSignature = nil
                     self.updateNowPlayingInfo()
                 }
             } catch {
@@ -717,6 +784,11 @@ struct HardwareVolumeCard: View {
                 Label("Volume Buttons", systemImage: "iphone.gen3.radiowaves.left.and.right")
                     .font(.headline)
                 Spacer()
+                if manager.disarmReason != nil {
+                    Button("Re-arm") { manager.rearm() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                }
                 Text(statusText)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(statusColor)
@@ -729,27 +801,11 @@ struct HardwareVolumeCard: View {
             }
             .pickerStyle(.segmented)
 
-            Text(manager.mode.summary)
+            Text(manager.disarmReason ?? manager.lastFeedback ?? manager.mode.summary)
                 .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            if let reason = manager.disarmReason {
-                HStack(spacing: 10) {
-                    Label(reason, systemImage: "pause.circle")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                    Spacer()
-                    Button("Re-arm") { manager.rearm() }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                }
-            } else if let feedback = manager.lastFeedback {
-                Text(feedback)
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+                .foregroundStyle(manager.disarmReason != nil ? Color.orange : Color.secondary)
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, minHeight: 32, alignment: .topLeading)
 
             DisclosureGroup("Button settings · \(zone.members.count > 1 ? "Group" : zone.coordinatorRoom)", isExpanded: $showSettings) {
                 VStack(alignment: .leading, spacing: 12) {

@@ -73,14 +73,18 @@ public struct VolumeButtonDetector: Equatable, Sendable {
     public private(set) var lastObserved: Float
     public private(set) var suppressResetsUntil: Date?
     public private(set) var fallbackRelativeMode = false
+    public private(set) var isParkedAtAnchor = false
+    public private(set) var awaitingReset = false
 
     private static let anchorMatchTolerance: Float = 0.02
     private static let deadband: Float = 0.005
 
     public init(anchor: Float = 0.5, initialVolume: Float = 0.5) {
         let clampedAnchor = min(max(anchor, 0.2), 0.8)
+        let clampedInitial = min(max(initialVolume, 0), 1)
         self.anchor = clampedAnchor
-        self.lastObserved = min(max(initialVolume, 0), 1)
+        self.lastObserved = clampedInitial
+        self.isParkedAtAnchor = abs(clampedInitial - clampedAnchor) < Self.anchorMatchTolerance
     }
 
     public mutating func arm(
@@ -89,14 +93,19 @@ public struct VolumeButtonDetector: Equatable, Sendable {
         now: Date,
         suppressionDuration: TimeInterval = 0.35
     ) {
-        self.anchor = min(max(anchor, 0.2), 0.8)
-        self.lastObserved = min(max(currentVolume, 0), 1)
+        let clampedAnchor = min(max(anchor, 0.2), 0.8)
+        let clampedCurrent = min(max(currentVolume, 0), 1)
+        self.anchor = clampedAnchor
+        self.lastObserved = clampedCurrent
         self.fallbackRelativeMode = false
+        self.isParkedAtAnchor = abs(clampedCurrent - clampedAnchor) < Self.anchorMatchTolerance
+        self.awaitingReset = !self.isParkedAtAnchor
         self.suppressResetsUntil = now.addingTimeInterval(max(0, suppressionDuration))
     }
 
     public mutating func beginResetSuppression(until deadline: Date) {
         suppressResetsUntil = deadline
+        awaitingReset = true
     }
 
     public mutating func handleOutputVolume(
@@ -109,10 +118,14 @@ public struct VolumeButtonDetector: Equatable, Sendable {
             self.suppressResetsUntil = nil
             lastObserved = clamped
             fallbackRelativeMode = false
+            isParkedAtAnchor = true
+            awaitingReset = false
             return nil
         }
 
-        let baseline = fallbackRelativeMode ? lastObserved : anchor
+        let useAnchor = isParkedAtAnchor && !fallbackRelativeMode && !awaitingReset
+            && abs(lastObserved - anchor) < Self.anchorMatchTolerance
+        let baseline = useAnchor ? anchor : lastObserved
         let diff = clamped - baseline
         guard abs(diff) >= Self.deadband else {
             lastObserved = clamped
@@ -121,6 +134,8 @@ public struct VolumeButtonDetector: Equatable, Sendable {
 
         let direction: HardwareVolumeDirection = diff > 0 ? .up : .down
         lastObserved = clamped
+        awaitingReset = true
+        isParkedAtAnchor = abs(clamped - anchor) < Self.anchorMatchTolerance
         // Always ask the host to re-park the slider so fallback mode can recover.
         return (direction, true)
     }
@@ -128,7 +143,10 @@ public struct VolumeButtonDetector: Equatable, Sendable {
     public mutating func verifyReset(currentVolume: Float) {
         let clamped = min(max(currentVolume, 0), 1)
         lastObserved = clamped
-        fallbackRelativeMode = abs(clamped - anchor) > Self.anchorMatchTolerance
+        let parked = abs(clamped - anchor) <= Self.anchorMatchTolerance
+        isParkedAtAnchor = parked
+        fallbackRelativeMode = !parked
+        awaitingReset = false
     }
 }
 
@@ -138,6 +156,7 @@ public actor VolumeDeltaCoalescer {
 
     private let dispatch: Dispatcher
     private let onResult: ResultHandler?
+    private let maxStepPerFlush: Int
     private var inFlight = false
     private var pendingZone: Zone?
     private var pendingDelta = 0
@@ -145,7 +164,12 @@ public actor VolumeDeltaCoalescer {
     private var generation: UInt64 = 0
     private var activeTask: Task<Void, Never>?
 
-    public init(dispatch: @escaping Dispatcher, onResult: ResultHandler? = nil) {
+    public init(
+        maxStepPerFlush: Int = 15,
+        dispatch: @escaping Dispatcher,
+        onResult: ResultHandler? = nil
+    ) {
+        self.maxStepPerFlush = min(max(maxStepPerFlush, 1), 100)
         self.dispatch = dispatch
         self.onResult = onResult
     }
@@ -156,18 +180,23 @@ public actor VolumeDeltaCoalescer {
             inFlight = true
             generation &+= 1
             let gen = generation
+            let clamped = clampDelta(delta)
             activeTask = Task { [weak self] in
-                await self?.flushLoop(initialZone: zone, initialDelta: delta, initialGroup: group, generation: gen)
+                await self?.flushLoop(initialZone: zone, initialDelta: clamped, initialGroup: group, generation: gen)
             }
             return
         }
 
         if let pendingZone, pendingZone.id == zone.id && pendingGroup == group {
-            pendingDelta = Self.clampDelta(pendingDelta + delta)
+            pendingDelta = clampDelta(pendingDelta + delta)
+            if pendingDelta == 0 {
+                self.pendingZone = nil
+                self.pendingGroup = false
+            }
         } else {
             pendingZone = zone
             pendingGroup = group
-            pendingDelta = Self.clampDelta(delta)
+            pendingDelta = clampDelta(delta)
         }
     }
 
@@ -183,7 +212,7 @@ public actor VolumeDeltaCoalescer {
 
     private func flushLoop(initialZone: Zone, initialDelta: Int, initialGroup: Bool, generation gen: UInt64) async {
         var currentZone = initialZone
-        var currentDelta = Self.clampDelta(initialDelta)
+        var currentDelta = clampDelta(initialDelta)
         var currentGroup = initialGroup
 
         while gen == generation && !Task.isCancelled {
@@ -209,6 +238,9 @@ public actor VolumeDeltaCoalescer {
                 pendingDelta = 0
                 pendingGroup = false
             } else {
+                pendingZone = nil
+                pendingDelta = 0
+                pendingGroup = false
                 inFlight = false
                 activeTask = nil
                 return
@@ -216,7 +248,7 @@ public actor VolumeDeltaCoalescer {
         }
     }
 
-    private static func clampDelta(_ delta: Int) -> Int {
-        min(max(delta, -100), 100)
+    private func clampDelta(_ delta: Int) -> Int {
+        min(max(delta, -maxStepPerFlush), maxStepPerFlush)
     }
 }

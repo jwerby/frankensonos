@@ -803,4 +803,75 @@ extension DaemonClient {
         guard !report.done.isEmpty else { throw ClientError.unreadable }
         return CommandReceipt(title: report.done, detail: report.detail)
     }
+
+    /// Interactive fast path for direct volume slider drags.
+    public func setVolume(
+        _ level: Int,
+        in zone: Zone,
+        room: String?,
+        group: Bool,
+        timeout: TimeInterval = 5
+    ) async throws -> CommandReceipt {
+        try Task.checkCancellation()
+        guard (0...100).contains(level) else {
+            throw ContractError.invalid("Volume must be between 0 and 100.")
+        }
+        _ = try zone.validated()
+        let targetAddress: String
+        if let room {
+            guard zone.members.contains(room) else {
+                throw ContractError.invalid("The room no longer belongs to this group.")
+            }
+            targetAddress = RoomID(household: zone.household, room: room).address
+        } else {
+            targetAddress = zone.id.address
+        }
+        var body: [String: JSONValue] = [
+            "zone": .string(targetAddress),
+            "volume": .integer(Int64(level))
+        ]
+        let applyGroup = group && zone.members.count > 1
+        if applyGroup { body["group"] = .bool(true) }
+        var request = URLRequest(url: try endpoint.resource(["volume"]),
+                                 cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(body)
+        try Task.checkCancellation()
+        let reply = try await transport.send(request)
+        try Self.check(reply)
+        let report = try Self.decode(Outcome.self, from: reply.data)
+        guard !report.done.isEmpty else { throw ClientError.unreadable }
+        return CommandReceipt(title: report.done, detail: report.detail)
+    }
+
+    /// Interactive fast path for room mute toggle buttons.
+    public func setMute(
+        _ muted: Bool,
+        room: String,
+        in zone: Zone,
+        timeout: TimeInterval = 5
+    ) async throws -> CommandReceipt {
+        try Task.checkCancellation()
+        _ = try zone.validated()
+        guard zone.members.contains(room) else {
+            throw ContractError.invalid("The room no longer belongs to this group.")
+        }
+        var request = URLRequest(url: try endpoint.resource(["mute"]),
+                                 cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode([
+            "zone": JSONValue.string(RoomID(household: zone.household, room: room).address),
+            "mute": JSONValue.bool(muted)
+        ])
+        try Task.checkCancellation()
+        let reply = try await transport.send(request)
+        try Self.check(reply)
+        let report = try Self.decode(Outcome.self, from: reply.data)
+        guard !report.done.isEmpty else { throw ClientError.unreadable }
+        return CommandReceipt(title: report.done, detail: report.detail)
+    }
 }

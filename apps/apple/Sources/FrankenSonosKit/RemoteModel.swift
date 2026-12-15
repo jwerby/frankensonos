@@ -149,6 +149,12 @@ public struct RemoteResult: Identifiable, Sendable {
         let isPlaying = house?.snapshot?.states[zone.id]?.isPlaying ?? false
         return try await client.sendImmediateTransport(action, in: zone, isCurrentlyPlaying: isPlaying)
     }
+    public func setVolumeImmediately(_ level: Int, in zone: Zone, room: String?, group: Bool) async throws -> CommandReceipt {
+        try await client.setVolume(level, in: zone, room: room, group: group)
+    }
+    public func setMuteImmediately(_ muted: Bool, room: String, in zone: Zone) async throws -> CommandReceipt {
+        try await client.setMute(muted, room: room, in: zone)
+    }
     public var canPrepare: Bool { canSchedule && selectedZone != nil }
     public var canSchedule: Bool { active && !stopped && !preferences.isEngaged && !playlistManagement.isEngaged && !favoriteManagement.isEngaged && !announcements.isEngaged && actionPhase == .idle && review == nil && scheduleReview == nil && undoReview == nil && sceneMutationReview == nil }
     public var canManageSchedules: Bool { canSchedule && panel == .schedules && schedulesObservedAt != nil && !panelLoading }
