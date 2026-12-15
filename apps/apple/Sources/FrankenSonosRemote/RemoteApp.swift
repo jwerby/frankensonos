@@ -1,6 +1,7 @@
 import Foundation
 
 #if os(macOS) || os(iOS)
+import Combine
 import SwiftUI
 import FrankenSonosKit
 #if os(macOS)
@@ -29,7 +30,9 @@ import AppKit
     let queueSearch: QueueSearchModel
     let spotifySearch: SpotifySearchModel
     let settingsReader: ListeningSettingsModel.Reader
+    let hardwareVolume = HardwareVolumeManager()
     let endpoint: String
+    private var hardwareSyncScheduled = false
     init(endpoint: DaemonEndpoint) {
         self.endpoint = endpoint.url.absoluteString
         let client = DaemonClient(endpoint: endpoint)
@@ -42,14 +45,30 @@ import AppKit
         diagnostics = DiagnosticsModel(client: client)
         queueSearch = QueueSearchModel(client: client)
         spotifySearch = SpotifySearchModel(client: client)
+        hardwareVolume.onBackgroundDisarm = { [weak model] in model?.suspend() }
+        hardwareVolume.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
         spotifySearch.onChange = { [weak self] in self?.objectWillChange.send() }
         queueSearch.onChange = { [weak self] in self?.objectWillChange.send() }
         diagnostics.onChange = { [weak self] in self?.objectWillChange.send() }
         rehearsal.onChange = { [weak self] in self?.objectWillChange.send() }
         catalog.onChange = { [weak self] in self?.objectWillChange.send() }
         activity.onChange = { [weak self] in self?.objectWillChange.send() }
-        model.onChange = { [weak self] in self?.objectWillChange.send() }
+        model.onChange = { [weak self] in
+            self?.objectWillChange.send()
+            self?.scheduleHardwareSync()
+        }
         spotify.onChange = { [weak self] in self?.objectWillChange.send() }
+    }
+    private var cancellables: Set<AnyCancellable> = []
+    private func scheduleHardwareSync() {
+        guard !hardwareSyncScheduled else { return }
+        hardwareSyncScheduled = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.hardwareSyncScheduled = false
+            self.hardwareVolume.sync(model: self.model)
+        }
     }
 }
 
@@ -70,10 +89,18 @@ import AppKit
         Group {
             if let bridge {
                 RemoteScreen(bridge: bridge, openSpotify: { showSpotify = true }, openActivity: { showActivity = true }) {
+                    bridge.hardwareVolume.stop()
                     bridge.spotify.stop(); bridge.activity.stop(); bridge.catalog.stop(); bridge.rehearsal.stop(); bridge.diagnostics.stop(); bridge.queueSearch.stop(); bridge.spotifySearch.stop(); bridge.model.stop()
                     showSpotify = false; showActivity = false; pendingReplay = nil
                     self.bridge = nil
                 }
+                #if os(iOS)
+                .overlay(alignment: .topLeading) {
+                    VolumeSliderHost(manager: bridge.hardwareVolume)
+                        .frame(width: 1, height: 1)
+                        .allowsHitTesting(false)
+                }
+                #endif
                 .sheet(isPresented: $showSpotify) { SpotifyPanel(bridge: bridge) }
                 .sheet(isPresented: $showActivity, onDismiss: { finishReplay(in: bridge) }) {
                     ActivityPanel(bridge: bridge) { selection in
@@ -150,16 +177,26 @@ import AppKit
         .onChange(of: scenePhase) { _, phase in
             if phase == .background {
                 pendingReplay = nil
-                bridge?.model.suspend(); bridge?.spotify.suspend(); bridge?.activity.suspend(); bridge?.catalog.suspend(); bridge?.rehearsal.suspend(); bridge?.diagnostics.suspend(); bridge?.queueSearch.suspend(); bridge?.spotifySearch.suspend()
+                bridge?.spotify.suspend(); bridge?.activity.suspend(); bridge?.catalog.suspend(); bridge?.rehearsal.suspend(); bridge?.diagnostics.suspend(); bridge?.queueSearch.suspend(); bridge?.spotifySearch.suspend()
+                if let bridge {
+                    bridge.hardwareVolume.handleScenePhase(.background, model: bridge.model)
+                    if !bridge.hardwareVolume.keepsBackgroundSessionAlive {
+                        bridge.model.suspend()
+                    }
+                }
             }
             else if phase == .active {
                 bridge?.model.resume()
+                if let bridge {
+                    bridge.hardwareVolume.handleScenePhase(.active, model: bridge.model)
+                }
                 if showSpotify { bridge?.spotify.resume() }
                 if showActivity { bridge?.activity.resume() }
             }
         }
         .onDisappear {
             pendingReplay = nil
+            bridge?.hardwareVolume.stop()
             bridge?.spotify.stop(); bridge?.activity.stop(); bridge?.catalog.stop(); bridge?.rehearsal.stop(); bridge?.diagnostics.stop(); bridge?.queueSearch.stop(); bridge?.spotifySearch.stop(); bridge?.model.stop()
         }
         .alert("Replay was not started", isPresented: Binding(get: { replayProblem != nil }, set: { if !$0 { replayProblem = nil } })) {

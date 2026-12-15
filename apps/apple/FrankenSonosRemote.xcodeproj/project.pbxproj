@@ -5,6 +5,26 @@
 	};
 	objectVersion = 56;
 	objects = {
+		B1000000000000000000000C = {
+			isa = PBXBuildFile;
+			fileRef = B2000000000000000000000C;
+		};
+		B2000000000000000000000C = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = HardwareVolumeManager.swift;
+			sourceTree = "<group>";
+		};
+		B1000000000000000000000D = {
+			isa = PBXBuildFile;
+			fileRef = B2000000000000000000000D;
+		};
+		B2000000000000000000000D = {
+			isa = PBXFileReference;
+			lastKnownFileType = audio.caf;
+			path = silence.caf;
+			sourceTree = "<group>";
+		};
 		B1000000000000000000000B = {
 			isa = PBXBuildFile;
 			fileRef = B2000000000000000000000B;
@@ -308,6 +328,7 @@
 				B10000000000000000000009,
 				B1000000000000000000000A,
 				B1000000000000000000000B,
+				B1000000000000000000000C,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -316,6 +337,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				A10000000000000000000009,
+				B1000000000000000000000D,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -355,6 +377,7 @@
 				B20000000000000000000009,
 				B2000000000000000000000A,
 				B2000000000000000000000B,
+				B2000000000000000000000C,
 			);
 			name = "Shared application";
 			path = Sources/FrankenSonosRemote;
@@ -365,6 +388,7 @@
 			children = (
 				A20000000000000000000009,
 				A2000000000000000000000A,
+				B2000000000000000000000D,
 			);
 			path = iOS;
 			sourceTree = "<group>";

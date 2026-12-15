@@ -139,6 +139,16 @@ public struct RemoteResult: Identifiable, Sendable {
         guard let zone = selectedZone else { return nil }
         return client.artworkURL(in: zone, track: selectedState?.track)
     }
+    public func artworkURL(for zone: Zone) -> URL? {
+        client.artworkURL(in: zone, track: house?.snapshot?.states[zone.id]?.track)
+    }
+    public func adjustVolumeImmediately(delta: Int, in zone: Zone, group: Bool) async throws -> CommandReceipt {
+        try await client.adjustVolume(delta: delta, in: zone, group: group)
+    }
+    public func sendImmediateTransport(_ action: ImmediateTransportAction, in zone: Zone) async throws -> CommandReceipt {
+        let isPlaying = house?.snapshot?.states[zone.id]?.isPlaying ?? false
+        return try await client.sendImmediateTransport(action, in: zone, isCurrentlyPlaying: isPlaying)
+    }
     public var canPrepare: Bool { canSchedule && selectedZone != nil }
     public var canSchedule: Bool { active && !stopped && !preferences.isEngaged && !playlistManagement.isEngaged && !favoriteManagement.isEngaged && !announcements.isEngaged && actionPhase == .idle && review == nil && scheduleReview == nil && undoReview == nil && sceneMutationReview == nil }
     public var canManageSchedules: Bool { canSchedule && panel == .schedules && schedulesObservedAt != nil && !panelLoading }

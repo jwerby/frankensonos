@@ -628,3 +628,68 @@ extension DaemonClient {
         }
     }
 }
+
+extension DaemonClient {
+    /// Interactive fast path for physical iPhone volume buttons, bypassing review sheets.
+    public func adjustVolume(delta: Int, in zone: Zone, group: Bool, timeout: TimeInterval = 5) async throws -> CommandReceipt {
+        try Task.checkCancellation()
+        guard delta != 0 && (-100...100).contains(delta) else {
+            throw ContractError.invalid("Choose a volume change of 1 to 100 points.")
+        }
+        _ = try zone.validated()
+        var body: [String: JSONValue] = [
+            "zone": .string(zone.id.address),
+            "delta": .integer(Int64(delta))
+        ]
+        let applyGroup = group && zone.members.count > 1
+        if applyGroup { body["group"] = .bool(true) }
+        var request = URLRequest(url: try endpoint.resource(["volume"]),
+                                 cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(body)
+        try Task.checkCancellation()
+        let reply = try await transport.send(request)
+        try Self.check(reply)
+        let report = try Self.decode(Outcome.self, from: reply.data)
+        guard !report.done.isEmpty else { throw ClientError.unreadable }
+        let label = applyGroup ? "Group volume" : "Volume"
+        let detailLine = report.volume.map { "\(label) \($0)%" } ?? report.done
+        return CommandReceipt(
+            title: report.done,
+            detail: ([detailLine] + (report.notes ?? []).map(\.detail)).joined(separator: "\n")
+        )
+    }
+
+    /// Interactive fast path for Lock Screen / Control Center media controls.
+    public func sendImmediateTransport(
+        _ action: ImmediateTransportAction,
+        in zone: Zone,
+        isCurrentlyPlaying: Bool,
+        timeout: TimeInterval = 10
+    ) async throws -> CommandReceipt {
+        try Task.checkCancellation()
+        _ = try zone.validated()
+        let path: [String]
+        switch action {
+        case .play: path = ["resume"]
+        case .pause: path = ["pause"]
+        case .togglePlayPause: path = [isCurrentlyPlaying ? "pause" : "resume"]
+        case .next: path = ["next"]
+        case .previous: path = ["previous"]
+        }
+        var request = URLRequest(url: try endpoint.resource(path),
+                                 cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(["zone": zone.id.address])
+        try Task.checkCancellation()
+        let reply = try await transport.send(request)
+        try Self.check(reply)
+        let report = try Self.decode(Outcome.self, from: reply.data)
+        guard !report.done.isEmpty else { throw ClientError.unreadable }
+        return CommandReceipt(title: report.done, detail: report.detail)
+    }
+}

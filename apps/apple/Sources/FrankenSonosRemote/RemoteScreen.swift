@@ -118,6 +118,9 @@ import FrankenSonosKit
                     if let zone = model.selectedZone {
                         nowPlaying(zone)
                         levels(zone)
+                        #if os(iOS)
+                        HardwareVolumeCard(manager: bridge.hardwareVolume, zone: zone)
+                        #endif
                         HStack(spacing: 12) {
                             Button { musicPanel = .queue; destination = .music } label: {
                                 Label("Up next", systemImage: "list.bullet")
@@ -655,6 +658,8 @@ import FrankenSonosKit
             Text(uri).font(.callout.monospaced()).textSelection(.enabled)
         case .volume(_, let room):
             Text("Room: \(RoomID(household: review.zone.household, room: room ?? review.zone.coordinatorRoom).address)")
+        case .adjustRoomVolume(_, let room):
+            Text("Room: \(RoomID(household: review.zone.household, room: room).address)")
         case .groupVolume, .adjustGroupVolume:
             Text("Rooms: \(review.zone.members.joined(separator: ", "))")
             if let level = review.state.groupVolume { Text("Current group volume: \(level)%") }

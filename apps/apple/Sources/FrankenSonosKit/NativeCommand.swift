@@ -14,6 +14,7 @@ public enum NativeCommand: Equatable, Sendable {
     case pause, resume, next, previous, tvInput
     case pauseEverywhere(WholeHousePause)
     case volume(Int, room: String?), groupVolume(Int), mute(Bool, room: String)
+    case adjustRoomVolume(by: Int, room: String)
     case adjustGroupVolume(by: Int)
     case fadeVolume(Int, room: String, seconds: UInt32), fadePause(seconds: UInt32)
     case seek(UInt32)
@@ -49,6 +50,7 @@ public enum NativeCommand: Equatable, Sendable {
         case .previous: "Previous track"
         case .volume(let n, _): "Set room volume to \(n)"
         case .groupVolume(let n): "Set group volume to \(n)"
+        case .adjustRoomVolume(let delta, let room): "\(delta < 0 ? "Lower" : "Raise") \(room) volume by \(delta.magnitude)"
         case .adjustGroupVolume(let delta): "\(delta < 0 ? "Lower" : "Raise") group volume by \(delta.magnitude)"
         case .mute(let flag, _): flag ? "Mute room" : "Unmute room"
         case .fadeVolume(let level, let room, let seconds): "Fade \(room) to \(level)% over \(seconds) seconds"
@@ -115,7 +117,7 @@ public enum NativeCommand: Equatable, Sendable {
         case .fadeVolume: "Gradually changes the selected speaker’s volume. House volume caps apply. A newer adjustment can interrupt the fade."
         case .pauseEverywhere: "Pauses playback once per group across all discovered households. The receipt identifies any groups the daemon skipped."
         case .fadePause: "Fades every room in this group to silence, pauses playback, then restores each room’s volume. A newer volume change can interrupt the fade."
-        case .volume, .mute: "Changes only the named room. The group's music and membership are unchanged."
+        case .volume, .adjustRoomVolume, .mute: "Changes only the named room. The group's music and membership are unchanged."
         case .djSkip: "Advances to the DJ's next whole work, not merely the next movement."
         case .djFilters(let change): change.explanation
         case .djSteer, .djClear: "Affects future DJ picks, not works already queued. Standing taste preferences stay unchanged."
@@ -190,6 +192,7 @@ public enum NativeCommand: Equatable, Sendable {
     public var room: String? {
         switch self {
         case .volume(_, let room): room
+        case .adjustRoomVolume(_, let room): room
         case .mute(_, let room), .fadeVolume(_, let room, _): room
         case .listeningSettings(.speaker(let change)): change.target.room
         default: nil
@@ -233,6 +236,9 @@ public enum NativeCommand: Equatable, Sendable {
             try require((0...100).contains(n), "Volume must be between 0 and 100.")
             path = ["volume"]; body["volume"] = .integer(Int64(n))
             if case .groupVolume = self { body["group"] = .bool(true) }
+        case .adjustRoomVolume(let delta, _):
+            try require(delta != 0 && (-100...100).contains(delta), "Choose a room volume change of 1 to 100 points.")
+            path = ["volume"]; body["delta"] = .integer(Int64(delta))
         case .adjustGroupVolume(let delta):
             try require(delta != 0 && (-100...100).contains(delta), "Choose a group volume change of 1 to 100 points.")
             path = ["volume"]; body["group"] = .bool(true); body["delta"] = .integer(Int64(delta))
@@ -330,7 +336,7 @@ public enum NativeCommand: Equatable, Sendable {
         _ = try current.validated(for: before.zone)
         let matches: Bool
         switch self {
-        case .volume: matches = before.volume != nil && before.volume == current.volume
+        case .volume, .adjustRoomVolume: matches = before.volume != nil && before.volume == current.volume
         case .fadeVolume:
             matches = before.volume != nil && before.volume == current.volume
                 && before.mute != nil && before.mute == current.mute
@@ -480,6 +486,10 @@ public enum NativeCommand: Equatable, Sendable {
             let report = try DaemonClient.decode(Outcome.self, from: data)
             guard !report.done.isEmpty else { throw ClientError.unreadable }
             if case .volume = self { guard let n = report.volume, (0...100).contains(n) else { throw ClientError.unreadable } }
+            if case .adjustRoomVolume = self {
+                guard let n = report.volume, (0...100).contains(n) else { throw ClientError.unreadable }
+                return CommandReceipt(title: report.done, detail: (["Room volume \(n)%"] + (report.notes ?? []).map(\.detail)).joined(separator: "\n"))
+            }
             if changesGroupVolume {
                 guard let n = report.volume, (0...100).contains(n) else { throw ClientError.unreadable }
                 return CommandReceipt(title: report.done, detail: (["Group volume \(n)%"] + (report.notes ?? []).map(\.detail)).joined(separator: "\n"))

@@ -269,6 +269,10 @@ public struct Scene: Codable, Equatable, Sendable, Identifiable {
         public let members: [String]
         public let source: Source
         public let playing: Bool?
+
+        public init(coordinator: String, members: [String], source: Source, playing: Bool? = nil) {
+            self.coordinator = coordinator; self.members = members; self.source = source; self.playing = playing
+        }
     }
     public struct Source: Codable, Equatable, Sendable {
         public let kind: String
